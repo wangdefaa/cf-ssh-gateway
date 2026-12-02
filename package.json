@@ -1,0 +1,48 @@
+{
+  "name": "cf-ssh-gateway",
+  "version": "0.5.0",
+  "description": "运行在 Cloudflare Workers 上的 SSH 网关：网页管理、浏览器终端、HTTP 和 MCP 接口、审计",
+  "scripts": {
+    "dev": "wrangler dev --port 8787 --ip 127.0.0.1 --test-scheduled",
+    "deploy": "npm run db:migrate:remote && wrangler deploy",
+    "typecheck": "wrangler types --include-env=false && tsc -p .",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "sshd:up": "./test/sshd/up.sh",
+    "test:e2e": "node test/e2e.mjs",
+    "test:e2e:ui": "node test/e2e-ui.mjs",
+    "test:ui-lint": "node test/ui-lint.mjs",
+    "test:unit": "node test/unit-audit.mjs && node test/unit-audit-export.mjs && node test/unit-archive.mjs && node test/unit-execout.mjs && node test/unit-recording.mjs && node test/unit-overview.mjs && node test/unit-access.mjs && node test/unit-scope.mjs && node test/unit-privilege.mjs && node test/unit-cli.mjs && node test/unit-i18n.mjs && node test/unit-network.mjs && node test/unit-vpc.mjs"
+  },
+  "type": "module",
+  "dependencies": {
+    "ssh2": "1.17.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261129.1",
+    "@types/node": "^26.6.11",
+    "@types/ssh2": "^1.15.6",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.169.1"
+  },
+  "private": true,
+  "bin": {
+    "cfssh": "skills/cf-ssh-gateway/scripts/cfssh.py"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "cloudflare": {
+    "bindings": {
+      "MASTER_KEY": {
+        "description": "加密机器凭据的主密钥，必须是 base64 编码的 32 字节。用 `openssl rand -base64 32` 生成，**另外备份一份**：丢了它，已保存的凭据就解不开了。"
+      },
+      "ADMIN_TOKEN": {
+        "description": "登录管理网页用的管理 token，至少 32 个字符。用 `openssl rand -base64 32 | tr -d '=+/'` 生成，保存在密码管理器里。"
+      }
+    }
+  }
+}

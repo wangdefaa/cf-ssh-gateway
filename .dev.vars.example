@@ -1,0 +1,12 @@
+# 一键部署时 Cloudflare 会按这个文件逐项让你填写 Secret；本地开发用 test/dev-setup.sh 生成 .dev.vars。
+
+# 加密机器凭据的主密钥：base64 编码的 32 字节。生成：openssl rand -base64 32（另外备份一份）
+MASTER_KEY=
+# 管理 token，登录管理网页用，至少 32 个字符。生成：openssl rand -base64 32 | tr -d '=+/'
+ADMIN_TOKEN=
+
+# 可选，一般不用填：在管理网页上配置 VPC 网络绑定时才需要，而且只在开了 Cloudflare Access 时生效（见 docs/deploy.md）。
+# 线上用 wrangler secret put 设置；这里保持注释，一键部署时就不会让你填。
+# CF_API_TOKEN 是 Cloudflare API Token，权限只给 Account → Workers Scripts → Edit；CF_ACCOUNT_ID 是账号 id。
+# CF_API_TOKEN=
+# CF_ACCOUNT_ID=

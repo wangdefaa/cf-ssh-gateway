@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+.dev.vars
+test/fixtures/
+*.log
+test/sshd/authorized_keys
+.wrangler-dev.log
+worker-configuration.d.ts
+public/vendor/

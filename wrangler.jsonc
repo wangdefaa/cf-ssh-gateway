@@ -1,0 +1,60 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cf-ssh-gateway",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  // 管理网页（public/）。所有请求先进 Worker：配置了 Cloudflare Access 时页面本身也要校验 Access
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "none",
+    "run_worker_first": true
+  },
+  // 把 xterm.js 从 node_modules 复制到 public/vendor
+  "build": { "command": "node scripts/vendor.mjs" },
+  // ssh2 的 agent.js 在模块顶层用到 __dirname
+  "define": { "__dirname": "\"/\"" },
+  "alias": {
+    "./crypto/poly1305.js": "./src/shims/poly1305.cjs",
+    "cpu-features": "./src/shims/cpu-features.cjs"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "cf-ssh-gateway",
+      "database_id": "2a88d498-4152-447d-8399-799dd2149199",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "SESSIONS", "class_name": "SshSession" },
+      { "name": "ARCHIVER", "class_name": "AuditArchiver" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["SshSession"] },
+    { "tag": "v2", "new_sqlite_classes": ["AuditArchiver"] }
+  ],
+  // 审计归档、命令输出留存和终端录像用的存储桶（都在设置页开关）：不想用 R2 就删掉这一项，清理时直接删除旧记录，输出留存和录像开不了
+  "r2_buckets": [{ "binding": "ARCHIVE", "bucket_name": "cf-ssh-gateway-audit" }],
+  // 可选：经 Cloudflare Tunnel 连没有公网地址的机器（Workers VPC，见 docs/deploy.md）。绑定名必须以 VPC 开头
+  // 绑整个账号网络（推荐，加隧道不用重新部署）：[{ "binding": "VPC", "network_id": "cf1:network" }]
+  // "vpc_networks": [{ "binding": "VPC_HOME", "tunnel_id": "<隧道 id>" }],
+  // 当前版本的 id。在管理网页上改 VPC 网络绑定前，网关用它确认 CF_SCRIPT_NAME 指向的就是这个 Worker（见 docs/deploy.md）
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
+  // 每天 UTC 19:00（北京时间 03:00）按设置页的保留期限删除旧的审计记录和留存的命令输出
+  "triggers": { "crons": ["0 19 * * *"] }
+  // 必需的 Secrets：MASTER_KEY、ADMIN_TOKEN（见 .dev.vars.example）
+  // 可选：API_TOKENS（JSON，{"名字": "token"}；也可以在管理网页上签发令牌），
+  // ACCESS_TEAM_DOMAIN、ACCESS_AUD（开启 Cloudflare Access JWT 校验），
+  // ACCESS_ADMIN_EMAILS（逗号分隔，名单里的 Access 用户登录管理网页不用输管理 token）
+  // 可选：在管理网页上配置 VPC 网络绑定（见 docs/deploy.md，只在开了 Cloudflare Access 时生效）：
+  // Secret CF_API_TOKEN（wrangler secret put，权限只给编辑 Workers 脚本，不要写在这个文件里），
+  // CF_ACCOUNT_ID（账号 id，wrangler secret put，或者写成 "vars": { "CF_ACCOUNT_ID": "<账号 id>" }），
+  // CF_SCRIPT_NAME（上面的 name 改过、或者用 --env 部署时才要配：--env staging 部署出来的名字是 cf-ssh-gateway-staging）。
+  // 在网页上配过绑定以后，把「设置」页给出的 vpc_networks 片段写回上面，不然下次 wrangler deploy 会把它们覆盖掉
+}

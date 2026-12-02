@@ -1,0 +1,171 @@
+import type { Env } from './env';
+import {
+  type AccessJwk,
+  accessIdentity,
+  isAccessUser,
+  isSameOriginWebRequest,
+  parseAdminEmails,
+  ssoAdminEmail,
+  verifyAccessJwt,
+} from './access';
+import { safeEqual, tokenHash } from './crypto';
+import { findActiveToken, touchToken } from './db';
+import { type TokenScope, scopeFromRow } from './scope';
+
+export interface Actor {
+  /** token 名字（审计用），Access 身份存在时附在后面；SSO 登录时是邮箱 */
+  name: string;
+  admin: boolean;
+  /** 没带 token，靠 Cloudflare Access 身份登录的管理员 */
+  sso?: boolean;
+  /**
+   * 这次请求是经 Cloudflare Access 登录的人发的：带了有效的 Access JWT，而且 JWT 里有非空的 email 声明。
+   * Access 服务令牌（没有 email）不算；没配 Access 时没有这个字段。只来自鉴权结果。
+   * 在网页上改 VPC 网络绑定要求它为 true（见 vpc.ts 的 vpcGate）
+   */
+  access?: boolean;
+  /**
+   * 使用范围（能访问的机器、自己的命令黑白名单）。只有网页签发的 token（api_tokens 表）才有，
+   * 每次请求都从库里现读，修改后下一次请求就生效。
+   * 管理 token、Worker Secret 里的静态 token、SSO 管理员没有这个字段，不受限。
+   */
+  scope?: TokenScope;
+  /**
+   * 网页签发的 token 才有：id 用来在执行机器操作前占一次使用次数（见 http.ts 的 audited），
+   * 另外三项是鉴权时读到的有效期和次数，whoami 原样返回。
+   */
+  issued?: IssuedToken;
+}
+
+/** 网页签发的 token 的有效期和次数（鉴权时从库里现读） */
+export interface IssuedToken {
+  id: string;
+  /** 毫秒时间戳，null 表示永不过期 */
+  expiresAt: number | null;
+  /** null 表示不限 */
+  maxUses: number | null;
+  useCount: number;
+}
+
+function json(status: number, error: string, headers: Record<string, string> = {}): Response {
+  return Response.json({ error }, { status, headers });
+}
+
+let apiTokensCache: { raw: string; entries: [string, string][] } | undefined;
+
+function apiTokens(env: Env): [string, string][] {
+  if (apiTokensCache && apiTokensCache.raw === env.API_TOKENS) return apiTokensCache.entries;
+  let entries: [string, string][] = [];
+  try {
+    const parsed = JSON.parse(env.API_TOKENS || '{}') as Record<string, unknown>;
+    entries = Object.entries(parsed).filter(
+      (e): e is [string, string] => typeof e[1] === 'string' && e[1].length >= 32,
+    );
+  } catch {
+    entries = [];
+  }
+  apiTokensCache = { raw: env.API_TOKENS, entries };
+  return entries;
+}
+
+/** 网页签发的 API token 格式：cfs_ + 32 字节的 base64url */
+export const ISSUED_TOKEN_RE = /^cfs_[A-Za-z0-9_-]{43}$/;
+
+/**
+ * 校验可选的 Cloudflare Access JWT。没配置 Access 时返回 null；配置了就必须通过，返回 JWT 的 claims；
+ * 失败返回错误响应。
+ */
+export async function checkAccessClaims(req: Request, env: Env): Promise<Record<string, unknown> | null | Response> {
+  if (!!env.ACCESS_TEAM_DOMAIN !== !!env.ACCESS_AUD) {
+    // 只配了一半时宁可拒绝服务，也不要让人误以为 Access 校验已经生效
+    return json(500, 'Cloudflare Access 配置不完整：ACCESS_TEAM_DOMAIN 和 ACCESS_AUD 必须同时设置');
+  }
+  if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD) return null;
+  const jwt = req.headers.get('Cf-Access-Jwt-Assertion');
+  if (!jwt) return json(403, '缺少 Cloudflare Access 凭证');
+  const domain = env.ACCESS_TEAM_DOMAIN;
+  const claims = await verifyAccessJwt(jwt, domain, env.ACCESS_AUD, (refresh) => accessKeys(domain, refresh));
+  if (!claims) return json(403, 'Cloudflare Access 凭证无效');
+  return claims;
+}
+
+/** 同上，只要身份字符串：没配置 Access 时是空串 */
+export async function checkAccess(req: Request, env: Env): Promise<string | Response> {
+  const claims = await checkAccessClaims(req, env);
+  if (claims instanceof Response) return claims;
+  return claims ? accessIdentity(claims) : '';
+}
+
+/** 校验 Bearer token（和可选的 Access JWT）。成功返回 Actor，失败返回错误响应。 */
+export async function authenticate(req: Request, env: Env, ctx?: ExecutionContext): Promise<Actor | Response> {
+  const claims = await checkAccessClaims(req, env);
+  if (claims instanceof Response) return claims;
+  const identity = claims ? accessIdentity(claims) : '';
+
+  const header = req.headers.get('Authorization') || '';
+  const m = /^Bearer\s+(\S+)$/i.exec(header);
+  if (!m) {
+    // 没带 token：配了 ACCESS_ADMIN_EMAILS 时，名单里的 Access 用户从管理网页直接当管理员
+    if (claims && env.ACCESS_ADMIN_EMAILS && new URL(req.url).pathname.startsWith('/v1/')) {
+      const email = ssoAdminEmail(claims, parseAdminEmails(env.ACCESS_ADMIN_EMAILS));
+      if (email && isSameOriginWebRequest(req)) return { name: email, admin: true, sso: true, access: true };
+      if (!email && typeof claims.email === 'string') {
+        return json(401, `Access 身份 ${claims.email} 不在管理员名单里`, { 'WWW-Authenticate': 'Bearer' });
+      }
+    }
+    return json(401, '缺少 Bearer token', { 'WWW-Authenticate': 'Bearer' });
+  }
+  const token = m[1];
+
+  let actor: Actor | undefined;
+  if (env.ADMIN_TOKEN && env.ADMIN_TOKEN.length >= 32 && (await safeEqual(token, env.ADMIN_TOKEN))) {
+    actor = { name: 'admin', admin: true };
+  } else {
+    for (const [name, value] of apiTokens(env)) {
+      if (await safeEqual(token, value)) {
+        actor = { name, admin: false };
+        break;
+      }
+    }
+  }
+  if (!actor && ISSUED_TOKEN_RE.test(token)) {
+    // 按哈希查库：token 有 256 位熵，查询耗时不会泄露有用信息
+    const row = await findActiveToken(env, await tokenHash(token));
+    if (row) {
+      // 过期用服务端时间判断，和「token 无效」分开报，调用方好提示人去换新令牌
+      if (row.expires_at !== null && row.expires_at <= Date.now()) {
+        return json(401, 'token 已过期', { 'WWW-Authenticate': 'Bearer' });
+      }
+      actor = {
+        name: row.name,
+        admin: false,
+        scope: scopeFromRow(row),
+        issued: { id: row.id, expiresAt: row.expires_at, maxUses: row.max_uses, useCount: row.use_count },
+      };
+      const touch = touchToken(env, row.id);
+      if (ctx) ctx.waitUntil(touch);
+      else await touch;
+    }
+  }
+  if (!actor) return json(401, 'token 无效', { 'WWW-Authenticate': 'Bearer' });
+  if (identity) actor.name = `${actor.name}(${identity})`;
+  if (isAccessUser(claims)) actor.access = true;
+  return actor;
+}
+
+// ---- Cloudflare Access 公钥（带缓存） ----
+
+let jwksCache: { domain: string; at: number; keys: AccessJwk[] } | undefined;
+
+async function accessKeys(domain: string, refresh = false): Promise<AccessJwk[]> {
+  const fresh = jwksCache && jwksCache.domain === domain;
+  // 未知 kid 触发的强制刷新最多每分钟一次，防止随机 kid 让每个请求都去拉公钥
+  if (fresh && (refresh ? Date.now() - jwksCache!.at < 60_000 : Date.now() - jwksCache!.at < 3600_000)) {
+    return jwksCache!.keys;
+  }
+  const r = await fetch(`https://${domain}/cdn-cgi/access/certs`);
+  if (!r.ok) throw new Error(`获取 Access 公钥失败: HTTP ${r.status}`);
+  const body = (await r.json()) as { keys?: AccessJwk[] };
+  jwksCache = { domain, at: Date.now(), keys: body.keys || [] };
+  return jwksCache.keys;
+}
