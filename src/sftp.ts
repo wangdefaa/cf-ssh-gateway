@@ -92,10 +92,17 @@ export function lstat(s: SFTPWrapper, path: string): Promise<Stats | null> {
   );
 }
 
-export function open(s: SFTPWrapper, path: string, flags: string): Promise<Buffer> {
-  return new Promise((resolve, reject) =>
-    s.open(path, flags as never, (err, h) => (err ? reject(sftpError(err, path)) : resolve(h))),
-  );
+/** mode：新建文件时的权限（不传按服务端默认） */
+export function open(s: SFTPWrapper, path: string, flags: string, mode?: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const done = (err: Error | null | undefined, h: Buffer) => (err ? reject(sftpError(err, path)) : resolve(h));
+    if (mode === undefined) s.open(path, flags as never, done);
+    else s.open(path, flags as never, { mode }, done);
+  });
+}
+
+export function chmod(s: SFTPWrapper, path: string, mode: number): Promise<void> {
+  return new Promise((resolve, reject) => s.chmod(path, mode, (err) => (err ? reject(sftpError(err, path)) : resolve())));
 }
 
 export function closeHandle(s: SFTPWrapper, h: Buffer): Promise<void> {
@@ -150,7 +157,10 @@ function rename(s: SFTPWrapper, from: string, to: string): Promise<void> {
   return new Promise((resolve, reject) => s.rename(from, to, (err) => (err ? reject(sftpError(err, to)) : resolve())));
 }
 
-/** 原子替换：优先用 posix-rename@openssh.com，不支持时先删目标再改名 */
+/**
+ * 原子替换：优先用 posix-rename@openssh.com。不支持时做不到原子：先把原文件挪到一边，新文件就位后再删掉它；
+ * 就位失败就把原文件挪回去，不会落得原文件和新文件都没了
+ */
 export async function renameOver(s: SFTPWrapper, from: string, to: string): Promise<void> {
   let supported = true;
   try {
@@ -166,9 +176,17 @@ export async function renameOver(s: SFTPWrapper, from: string, to: string): Prom
   } catch (e) {
     if (supported) throw e;
   }
-  const existing = await stat(s, to);
-  if (existing) await unlink(s, to);
-  await rename(s, from, to);
+  if (!(await stat(s, to))) return rename(s, from, to);
+  const rand = [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const backup = `${to}.cfssh-old.${rand}`;
+  await rename(s, to, backup);
+  try {
+    await rename(s, from, to);
+  } catch (e) {
+    await rename(s, backup, to).catch(() => {});
+    throw e;
+  }
+  await unlink(s, backup).catch(() => {});
 }
 
 export async function readSmallFile(s: SFTPWrapper, path: string, size: number): Promise<Buffer> {
@@ -184,13 +202,13 @@ export async function readSmallFile(s: SFTPWrapper, path: string, size: number):
 
 /**
  * 只用于网关自己的临时文件：先删掉同名项（如果是符号链接，删的是链接本身），再排他创建（O_EXCL），
- * 不会顺着别人预先放好的符号链接写到其他文件上。
+ * 不会顺着别人预先放好的符号链接写到其他文件上。mode：创建时的权限（不传按服务端默认）
  */
-export async function writeWholeFile(s: SFTPWrapper, path: string, data: Uint8Array): Promise<void> {
+export async function writeWholeFile(s: SFTPWrapper, path: string, data: Uint8Array, mode?: number): Promise<void> {
   const existing = await lstat(s, path);
   if (existing?.isDirectory()) throw new GwError(400, `临时文件路径被目录占用: ${path}`);
   if (existing) await unlink(s, path);
-  const h = await open(s, path, 'wx');
+  const h = await open(s, path, 'wx', mode);
   try {
     const buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     const jobs: Promise<void>[] = [];

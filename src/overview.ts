@@ -6,14 +6,18 @@
 export type AuditOutcomeFilter = 'success' | 'failure' | 'running';
 
 /**
- * 失败：以 error 开头（被拒绝、连接或认证失败、网关报错）、timeout、abnormal、missing（要删的东西不存在），
- * 命令的退出码不是 0，终端命令审计没写进去（cmd-audit-failed）。
+ * 失败：以 error 开头（被拒绝、连接或认证失败、网关报错）、timeout、abnormal、stopped（后台命令被停掉）、missing（要删的东西不存在），
+ * 命令的退出码不是 0，终端命令审计没写进去（cmd-audit-failed），结束的任务里有失败或被拒绝的步骤（见 run.ts）。
  * 终端会话的退出码不算失败（Ctrl-C 退出是 130），列表里也只是中性的 exit N。
  * 进行中：started（还没结束，或者网关中途出错没补上结果）。其余都是成功。
  */
-export const OUTCOME_FAILED = `(outcome LIKE 'error%' OR outcome IN ('timeout', 'abnormal', 'missing')
+export const OUTCOME_FAILED = `(outcome LIKE 'error%' OR outcome IN ('timeout', 'abnormal', 'stopped', 'missing')
   OR (outcome LIKE 'exit=%' AND outcome <> 'exit=0' AND outcome NOT LIKE 'exit=0 %' AND action <> 'shell')
-  OR outcome LIKE '% cmd-audit-failed')`;
+  OR outcome LIKE '% cmd-audit-failed'
+  OR (action = 'run' AND (outcome GLOB '* failed=[1-9]*' OR outcome GLOB '* denied=[1-9]*')))`;
+
+/** 任务最长多久（同 run.ts 的 RUN_MAX_MS，单元测试核对两边一致）：总览按步骤统计时，往前多找这么久开的任务 */
+export const RUN_SPAN_MS = 4 * 3_600_000;
 
 export const OUTCOME_SQL: Record<AuditOutcomeFilter, string> = {
   running: "outcome = 'started'",
@@ -99,6 +103,8 @@ export interface RecentFailure {
   action: string;
   connection: string | null;
   outcome: string;
+  /** 任务里的步骤：所在任务的 id；顶层记录是 null */
+  parent_id: number | null;
 }
 
 export interface TokenStats {
@@ -255,8 +261,27 @@ export interface WindowStatRow {
  * 活动柱状图和三个排行共用一次扫描：按格子、机器、身份、操作分组，再由 summarizeWindow 分别汇总。
  * 总览是登录后的默认页，分四次扫同一个窗口会让 D1 的读取行数翻四倍。
  */
+/**
+ * 窗口里的操作：顶层记录（任务本身、打开任务详情时自动记的查看除外），加上任务里的步骤——总览数步骤不数任务。
+ * 步骤按自己的时间算格子；任务最长 RUN_SPAN_MS，所以往前多找这么久开的任务。终端里敲的命令（shell.cmd）不算
+ */
+function opsWindow(w: RangeWindow, cols: string, useIdBound: boolean, cond = ''): SqlQuery {
+  const end = w.from + w.buckets * w.bucketMs;
+  const top = auditWindow(w, useIdBound);
+  const and = cond ? ` AND ${cond}` : '';
+  // 任务记录走自己的部分索引 audit_run，不再扫一遍顶层记录；步骤走 audit_parent
+  return {
+    sql: `SELECT ${cols} FROM ${top.from} WHERE ${top.where} AND action <> 'run'${and}
+      UNION ALL
+      SELECT ${cols} FROM audit WHERE ts >= ? AND ts < ?${and}
+        AND parent_id IN (SELECT id FROM audit INDEXED BY audit_run
+          WHERE action = 'run' AND parent_id IS NULL AND ts >= ? AND ts < ?)`,
+    binds: [...top.binds, w.from, end, w.from - RUN_SPAN_MS, end],
+  };
+}
+
 export function windowStatsSql(w: RangeWindow, useIdBound = true): SqlQuery {
-  const win = auditWindow(w, useIdBound);
+  const ops = opsWindow(w, 'ts, connection, actor, action, outcome', useIdBound);
   return {
     sql: `SELECT
       CAST((ts - ?) / ? AS INTEGER) AS b,
@@ -267,10 +292,9 @@ export function windowStatsSql(w: RangeWindow, useIdBound = true): SqlQuery {
       SUM(CASE WHEN ${OUTCOME_SQL.success} THEN 1 ELSE 0 END) AS ok,
       SUM(CASE WHEN ${OUTCOME_SQL.failure} THEN 1 ELSE 0 END) AS fail,
       SUM(CASE WHEN ${OUTCOME_SQL.running} THEN 1 ELSE 0 END) AS running
-    FROM ${win.from}
-    WHERE ${win.where}
+    FROM (${ops.sql})
     GROUP BY b, connection, actor, action`,
-    binds: [w.from, w.bucketMs, ...win.binds],
+    binds: [w.from, w.bucketMs, ...ops.binds],
   };
 }
 
@@ -316,21 +340,17 @@ export function summarizeWindow(
   };
 }
 
-/** 窗口内最近的失败记录（最多 N 条，不取 detail，outcome 截到 200 字） */
+/**
+ * 窗口内最近的失败（最多 N 条，不取 detail，outcome 截到 200 字）。任务里失败的步骤也在内，
+ * 带上所在任务的 id（parent_id），总览点进去时展开那个任务；顶层记录的 parent_id 是 null
+ */
 export function recentFailuresSql(w: RangeWindow, limit = 10, useIdBound = true): SqlQuery {
-  const win = auditWindow(w, useIdBound);
-  return {
-    sql: `SELECT
-      id,
-      ts,
-      actor,
-      action,
-      connection,
-      substr(COALESCE(outcome, ''), 1, 200) AS outcome
-    FROM ${win.from}
-    WHERE ${win.where} AND ${OUTCOME_SQL.failure}
-    ORDER BY id DESC
-    LIMIT ?`,
-    binds: [...win.binds, limit],
-  };
+  // 两段各自筛出失败再合并：顶层那段沿 audit_top 从新往旧扫，凑够条数就停
+  const ops = opsWindow(
+    w,
+    "id, ts, actor, action, connection, substr(COALESCE(outcome, ''), 1, 200) AS outcome, parent_id",
+    useIdBound,
+    OUTCOME_SQL.failure,
+  );
+  return { sql: `${ops.sql} ORDER BY id DESC LIMIT ?`, binds: [...ops.binds, limit] };
 }

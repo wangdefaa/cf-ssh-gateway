@@ -1419,6 +1419,69 @@ const viewLogs = async () => (await api('GET', '/v1/admin/audit?limit=100&action
 const lastId = async (action) => (await api('GET', `/v1/admin/audit?limit=1&action=${action}`)).data[0]?.id ?? 0;
 const runExec = (command, opts = {}) => api('POST', '/v1/exec', { json: { connection: C.pw, command }, ...opts });
 
+await t('设置：用户名映射整份替换，身份转小写、按身份排序；校验不过和令牌来改都不存；增、删、改名各记一条审计（中英文），没变的不记；whoami 只给管理网页带上映射', async () => {
+  const before = (await api('GET', '/v1/admin/settings')).data.actorAliases;
+  assert.ok(Array.isArray(before), JSON.stringify(before));
+  const who = `alias-${RUN}@example.com`;
+  const svc = `svc${RUN}.access`;
+  const put = (list, opts = {}) => api('PATCH', '/v1/admin/settings', { json: { actorAliases: list }, ...opts });
+  const mine = (list) => list.filter((x) => x.identity === who || x.identity === svc);
+  try {
+    const bads = [
+      { [who]: '甲' },
+      [{ identity: 'admin', name: '甲' }],
+      [{ identity: `mac(${who})`, name: '甲' }],
+      [{ identity: who, name: '甲(乙)' }],
+      [{ identity: who, name: '甲/mcp' }],
+      [{ identity: who, name: ' ' }],
+      [{ identity: who, name: '字'.repeat(33) }],
+      [{ identity: who }],
+      [{ identity: who, name: '甲' }, { identity: who.toUpperCase(), name: '乙' }],
+    ];
+    for (const bad of bads) assert.equal((await put(bad)).status, 400, JSON.stringify(bad));
+    assert.equal((await put([{ identity: who, name: '甲' }], { token: client.token })).status, 403);
+    assert.deepEqual((await api('GET', '/v1/admin/settings')).data.actorAliases, before, '被拒绝的都没存下');
+
+    const start = await lastId('settings.update');
+    const r1 = await put([...before, { identity: svc, name: 'CI' }, { identity: who.toUpperCase(), name: ' 甲 ' }]);
+    ok(r1);
+    assert.deepEqual(mine(r1.data.actorAliases), [{ identity: who, name: '甲' }, { identity: svc, name: 'CI' }]);
+    const ids = r1.data.actorAliases.map((x) => x.identity);
+    assert.deepEqual(ids, [...ids].sort(), '按身份排序');
+    // 原样再存一次、只调个顺序：都不算改动
+    ok(await put(r1.data.actorAliases));
+    ok(await put([...r1.data.actorAliases].reverse()));
+    const r2 = await put([...before, { identity: who, name: '乙' }]);
+    ok(r2);
+    assert.deepEqual(mine(r2.data.actorAliases), [{ identity: who, name: '乙' }]);
+    await sleep(300);
+    const logs = (await api('GET', '/v1/admin/audit?limit=20&action=settings.update')).data.filter((e) => e.id > start);
+    assert.deepEqual(
+      logs.map((e) => e.detail).sort(),
+      [
+        `身份别名：新增 ${who} → 甲`,
+        `身份别名：新增 ${svc} → CI`,
+        `身份别名：${who}：甲 → 乙`,
+        `身份别名：删除 ${svc}（原：CI）`,
+      ].sort(),
+    );
+    const en = await fetch(`${U}/v1/admin/audit?limit=20&action=settings.update`, {
+      headers: { Authorization: `Bearer ${admin.token}`, 'X-CFSSH-Lang': 'en' },
+    });
+    const enLogs = (await en.json()).filter((e) => e.id > start).map((e) => e.detail);
+    assert.ok(enLogs.includes(`Identity alias: added ${who} → 甲`), JSON.stringify(enLogs));
+    assert.ok(enLogs.includes(`Identity alias: ${who}: 甲 → 乙`), JSON.stringify(enLogs));
+    assert.ok(enLogs.includes(`Identity alias: removed ${svc} (was CI)`), JSON.stringify(enLogs));
+
+    // 管理网页的请求带 X-CFSSH-Web：whoami 里有映射；命令行的 whoami 不变；令牌带着这个头也拿不到
+    const whoami = async (token, headers = {}) => (await fetch(`${U}/v1/whoami`, { headers: { Authorization: `Bearer ${token}`, ...headers } })).json();
+    assert.deepEqual(mine((await whoami(admin.token, { 'X-CFSSH-Web': '1' })).actorAliases), [{ identity: who, name: '乙' }]);
+    assert.equal('actorAliases' in (await whoami(admin.token)), false);
+    assert.equal('actorAliases' in (await whoami(client.token, { 'X-CFSSH-Web': '1' })), false);
+  } finally {
+    await put(before);
+  }
+});
 await t('设置：归档开关和输出留存的字段、校验；令牌不能改；改动记审计，没变的不记', async () => {
   const cur = outSettings;
   for (const k of ['archiveBucket', 'auditArchive', 'auditArchiveEnabled', 'execOutput', 'execOutputEnabled']) {
@@ -2710,7 +2773,7 @@ if (CHROME) {
         assert.equal(s.state, 'no-access', JSON.stringify(s));
         assert.equal(s.badge, '', '标题旁不放「只读」标识，原因写在只读那一行');
         assert.ok(s.lock.includes(reason), `只读那一行写着原因：${s.lock}`);
-        assert.match(s.warn, /Cloudflare API Token|Cloudflare API token/, '一直看得见的安全提醒');
+        assert.match(s.warn, /API Token|API token/, '一直看得见的安全提醒');
         for (const a of ['add', 'undo', 'save']) assert.ok(s.buttons.some((x) => x.action === a), `有 ${a} 按钮（变灰，不藏起来）`);
         for (const x of s.buttons) {
           assert.ok(x.disabled, `${x.action} 变灰`);
@@ -2905,7 +2968,329 @@ if (CHROME) {
       await patchSettings({ execOutput: was });
     }
   });
+
+  await t('用户名映射（无头 Chrome）：审计页把映射过的邮箱和 Access 小标签显示成起的名字，悬停看原来的，没映射的照旧；设置页添加时报错留在弹窗里，能改名、删除；窄屏不横向溢出', async () => {
+    const before = (await api('GET', '/v1/admin/settings')).data.actorAliases;
+    const who = `alias-ui-${RUN}@example.com`;
+    const other = `alias-no-${RUN}@example.com`;
+    const added = `alias-add-${RUN}@example.com`;
+    const svc = `aliasui${RUN}.access`;
+    const conn = `alias-${RUN}`;
+    const now = Date.now();
+    d1(
+      `INSERT INTO audit (ts, actor, action, connection, detail, outcome, duration_ms) VALUES
+         (${now - 3000}, '${other}', 'test', '${conn}', '测试连接', 'ok 40ms', 40),
+         (${now - 2000}, 'mac(${svc})', 'exec', '${conn}', 'uptime', 'exit=0', 120),
+         (${now - 1000}, '${who}', 'test', '${conn}', '测试连接', 'ok 42ms', 42);`,
+    );
+    await patchSettings({ actorAliases: [...before, { identity: who, name: '小王' }, { identity: svc, name: 'CI 流水线' }] });
+    const b = await openChrome();
+    try {
+      await b.send('Page.navigate', { url: `${U}/#/login` });
+      await b.waitFor(`location.origin === ${JSON.stringify(new URL(U).origin)} && document.readyState === 'complete'`, 10_000, '登录页');
+      const open = async (hash) => {
+        await b.js(
+          `window.__stale = true; sessionStorage.setItem('cfssh.adminToken', ${JSON.stringify(admin.token)}); localStorage.setItem('cfssh.lang', 'zh'); history.replaceState(null, '', '/${hash}'); true`,
+        );
+        await b.send('Page.reload', { ignoreCache: true });
+      };
+
+      await open(`#/audit?connection=${conn}`);
+      await b.waitFor(`!window.__stale && document.querySelectorAll('.aud-row').length === 3`, 10_000, '审计记录');
+      const rows = await b.js(`[...document.querySelectorAll('.aud-row')].map((r) => ({
+        text: r.querySelector('.aud-text')?.textContent || '',
+        // 展开后的详情里身份还会再出现一次，这里只看标题那一行
+        alias: [...r.querySelectorAll('.aud-head .actor-alias')].map((x) => [x.textContent, x.dataset.tip]),
+        via: [...r.querySelectorAll('.aud-head .actor-via')].map((x) => [x.textContent, x.dataset.tip]),
+      }))`);
+      assert.deepEqual(rows[0].alias, [['小王', who]], JSON.stringify(rows[0]));
+      assert.ok(rows[0].text.startsWith('小王') && !rows[0].text.includes(who), rows[0].text);
+      assert.deepEqual(rows[1].via, [['Access CI 流水线', svc]], JSON.stringify(rows[1]));
+      assert.deepEqual(rows[1].alias, []);
+      assert.ok(rows[2].text.startsWith(other), `没映射的照旧显示邮箱：${rows[2].text}`);
+      assert.deepEqual(rows[2].alias, []);
+
+      await open('#/settings');
+      await b.waitFor(`!window.__stale && !!document.querySelector('#settings-aliases .alias-table')`, 10_000, '设置页的用户名映射');
+      const table = () => b.js(`[...document.querySelectorAll('#settings-aliases .alias-table tbody tr')].map((r) => [r.cells[0].textContent, r.cells[1].textContent])`);
+      const has = async (identity) => (await table()).find((r) => r[0] === identity)?.[1] ?? null;
+      assert.equal(await has(who), '小王');
+      assert.equal(await has(svc), 'CI 流水线');
+
+      // 添加：格式不对时网关的报错留在弹窗里，改对了再提交
+      await b.js(`document.querySelector('[data-alias-action="add"]').click(); true`);
+      await b.waitFor(`!!document.querySelector('#alias-identity')`, 3000, '添加弹窗');
+      const submit = (identity, name) =>
+        b.js(`(() => {
+          document.querySelector('#alias-identity').value = ${JSON.stringify(identity)};
+          const n = document.querySelector('#alias-name');
+          n.value = ${JSON.stringify(name)};
+          n.closest('form').requestSubmit();
+          return true;
+        })()`);
+      await submit('not-an-email', '老张');
+      await b.waitFor(`(document.querySelector('.modal-dialog .alert')?.textContent || '').includes('身份须为邮箱')`, 5000, '弹窗里的报错');
+      assert.equal(await has('not-an-email'), null);
+      await submit(who, '老张');
+      await b.waitFor(`(document.querySelector('.modal-dialog .alert')?.textContent || '').includes('已有别名')`, 5000, '重复身份的报错');
+      await submit(added.toUpperCase(), '老张');
+      await b.waitFor(`!document.querySelector('#alias-identity')`, 5000, '保存后弹窗关掉');
+      assert.equal(await has(added), '老张', '身份存成小写');
+
+      // 改名
+      const rowBtn = (identity, i) =>
+        b.js(`(() => {
+          const tr = [...document.querySelectorAll('#settings-aliases .alias-table tbody tr')].find((r) => r.cells[0].textContent === ${JSON.stringify(identity)});
+          tr.querySelectorAll('.row-actions button')[${i}].click();
+          return true;
+        })()`);
+      await rowBtn(added, 0);
+      await b.waitFor(`document.querySelector('#alias-identity')?.value === ${JSON.stringify(added)}`, 3000, '修改弹窗带着原来的值');
+      await submit(added, '张工');
+      await b.waitFor(`!document.querySelector('#alias-identity')`, 5000, '保存后弹窗关掉');
+      assert.equal(await has(added), '张工');
+
+      // 删除：先弹确认框
+      await rowBtn(added, 1);
+      await b.waitFor(`!!document.querySelector('.modal-dialog[role="dialog"] .btn-danger')`, 3000, '删除确认框');
+      assert.equal(await has(added), '张工', '确认之前不删');
+      await b.js(`document.querySelector('.modal-dialog[role="dialog"] .btn-danger').click(); true`);
+      await b.waitFor(`![...document.querySelectorAll('#settings-aliases .alias-table tbody tr')].some((r) => r.cells[0].textContent === ${JSON.stringify(added)})`, 5000, '删掉的那一行消失');
+      const saved = (await api('GET', '/v1/admin/settings')).data.actorAliases;
+      assert.equal(saved.some((x) => x.identity === added), false);
+      assert.equal(saved.find((x) => x.identity === who)?.name, '小王', '别的映射不受影响');
+
+      await b.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 1, mobile: true });
+      await sleep(300);
+      const overflow = await b.js(`document.documentElement.scrollWidth - innerWidth`);
+      assert.equal(overflow <= 0, true, `窄屏横向溢出 ${overflow}px`);
+    } finally {
+      await b.close();
+      await patchSettings({ actorAliases: before });
+      d1(`DELETE FROM audit WHERE connection = '${conn}'`);
+    }
+  });
 } else console.log('  - 跳过设置页布局的浏览器检查（找不到 Chrome，可以用 CHROME_PATH 指定）');
+
+if (CHROME) {
+  await t('任务（无头 Chrome）：点一行开弹窗，各步的输出直接显示，颜色码画成颜色、不露乱码，右上角复制的是纯文字；看输出、回放都不记审计；回放和详情一样大，底部只有关闭；窄屏不横向溢出', async () => {
+    const was = (await api('GET', '/v1/admin/settings')).data.execOutput;
+    await patchSettings({ execOutput: true });
+    const mark = `ui-run-${RUN}`;
+    const tr = await api('POST', '/v1/admin/tokens', { json: { name: `ui-run-${RUN}` } });
+    ok(tr, 201);
+    const tok = tr.data;
+    let runId = 0;
+    const b = await openChrome();
+    try {
+      const st = await api('POST', '/v1/runs', { token: tok.token, json: { connection: C.pw, purpose: `巡检 ${mark}` } });
+      ok(st, 201);
+      runId = st.data.run;
+      const ex = (command) => api('POST', '/v1/exec', { token: tok.token, json: { connection: C.pw, command, run: runId } });
+      ok(await ex(`printf '\\033[32mPASS\\033[0m disk ${mark}\\n\\033[1;33mWARN\\033[0m swap\\n\\033]0;title\\007\\033[2Kdone\\n'`));
+      const failed = await ex('echo oops >&2; exit 3');
+      ok(failed);
+      assert.equal(failed.data.exitCode, 3);
+      ok(await ex('uname -s'));
+      ok(await api('POST', '/v1/runs/end', { token: tok.token, json: { run: runId } }));
+      // 输出在命令返回之后才存好：等三步都标上 saved
+      await until(
+        async () => {
+          const row = (await api('GET', `/v1/admin/audit?limit=5&action=run&q=${encodeURIComponent(mark)}`)).data[0];
+          return row?.id === runId && row.commands?.length === 3 && row.commands.every((c) => c.exec_output === 'saved');
+        },
+        10_000,
+        '任务各步的输出存好',
+      );
+      const maxId = () => Number(d1('SELECT MAX(id) AS n FROM audit')[0]?.n || 0);
+      const before = maxId();
+
+      await b.send('Page.navigate', { url: `${U}/#/login` });
+      await b.waitFor(`location.origin === ${JSON.stringify(new URL(U).origin)} && document.readyState === 'complete'`, 10_000, '登录页');
+      await b.js(
+        `window.__stale = true; sessionStorage.setItem('cfssh.adminToken', ${JSON.stringify(admin.token)}); localStorage.setItem('cfssh.lang', 'zh'); history.replaceState(null, '', '/#/audit?action=run&q=${mark}&open=${runId}'); true`,
+      );
+      await b.send('Page.reload', { ignoreCache: true });
+      // 地址里带 open=<id>：一进来就打开这个任务的弹窗，三步的输出取完
+      await b.waitFor(
+        `!window.__stale && document.querySelectorAll('.modal-dialog .aud-term').length === 3 && !document.querySelector('.modal-dialog .aud-term-wait') && document.querySelectorAll('.modal-dialog .aud-term-text').length === 3`,
+        15_000,
+        '任务弹窗和各步的输出',
+      );
+      const detail = await b.js(`(() => {
+        const dlg = document.querySelector('.modal-dialog');
+        const terms = [...dlg.querySelectorAll('.aud-term')];
+        return {
+          xl: dlg.classList.contains('modal-xl'),
+          title: dlg.querySelector('.modal-title')?.textContent || '',
+          rowOpen: document.querySelector('.aud-row.is-pop')?.classList.contains('is-open') || false,
+          footer: [...dlg.querySelectorAll('.modal-footer button')].map((x) => x.textContent.trim()),
+          lead: dlg.querySelector('.modal-footer button')?.classList.contains('aud-modal-lead') || false,
+          copyAll: dlg.textContent.includes('复制全部命令'),
+          hint: dlg.querySelector('.aud-step-hint')?.textContent || '',
+          cmds: terms.map((x) => x.querySelector('.aud-term-cmd').textContent),
+          outs: terms.map((x) => x.querySelector('.aud-term-out').textContent),
+          esc: terms.some((x) => /[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]|\\[[0-9;]*m/.test(x.querySelector('.aud-term-out').textContent)),
+          colored: [...terms[0].querySelectorAll('.aud-term-out span')].map((s) => [s.className, s.textContent]),
+          colorOk: getComputedStyle(terms[0].querySelector('.ansi-g')).color !== getComputedStyle(terms[0].querySelector('.aud-term-out')).color,
+          stderr: [...terms[1].querySelectorAll('.aud-term-text.is-stderr')].map((x) => x.textContent),
+          tools: terms.map((x) => x.querySelectorAll('.aud-term-tools button').length),
+          res: [...dlg.querySelectorAll('.aud-step-res')].map((x) => x.textContent.split(' · ')[0]),
+          tones: [...dlg.querySelectorAll('.aud-step-res')].map((x) => ['is-ok', 'is-warn', 'is-err'].find((c) => x.classList.contains(c)) || ''),
+          width: dlg.offsetWidth,
+        };
+      })()`);
+      assert.equal(detail.xl, true, '任务弹窗是 xl 尺寸');
+      assert.equal(detail.title, `巡检 ${mark}`);
+      assert.equal(detail.rowOpen, true, '弹窗开着时那一行标成打开');
+      assert.deepEqual(detail.footer, ['回放', '关闭']);
+      assert.equal(detail.lead, true, '回放靠左');
+      assert.equal(detail.copyAll, false, '没有「复制全部命令」');
+      assert.equal(detail.hint, '输出按原样显示，没有打码。');
+      assert.deepEqual(detail.cmds.map((x) => x.replace(/^\$ /, '')), [
+        `printf '\\033[32mPASS\\033[0m disk ${mark}\\n\\033[1;33mWARN\\033[0m swap\\n\\033]0;title\\007\\033[2Kdone\\n'`,
+        'echo oops >&2; exit 3',
+        'uname -s',
+      ]);
+      // 颜色码画成颜色，改标题、清行这类序列去掉，正文一个字不少
+      assert.equal(detail.outs[0], `PASS disk ${mark}\nWARN swap\ndone`);
+      assert.equal(detail.esc, false, `输出里露出了转义序列 ${JSON.stringify(detail.outs)}`);
+      assert.deepEqual(detail.colored, [
+        ['ansi-g', 'PASS'],
+        ['ansi-y ansi-bold', 'WARN'],
+      ]);
+      assert.equal(detail.colorOk, true, '带颜色的字和正文颜色不同');
+      assert.deepEqual(detail.stderr, ['oops']);
+      assert.equal(detail.outs[1], 'stderroops');
+      assert.equal(detail.outs[2], 'Linux');
+      assert.deepEqual(detail.tools, [1, 1, 1], '每一步右上角有一个复制按钮');
+      assert.deepEqual(detail.res, ['exit 0', 'exit 3', 'exit 0']);
+      assert.deepEqual(detail.tones, ['is-ok', 'is-warn', 'is-ok']);
+
+      // 复制出去的是去掉转义序列的纯文字
+      await b.js(`window.__copied = []; navigator.clipboard.writeText = async (s) => { window.__copied.push(s); }; document.querySelector('.modal-dialog .aud-term-tools button').click(); true`);
+      await b.waitFor(`window.__copied.length === 1`, 3000, '复制输出');
+      assert.equal(await b.js(`window.__copied[0]`), `PASS disk ${mark}\nWARN swap\ndone\n`);
+
+      // 回放：和任务详情一样宽，底部只有「关闭」；拖到最后，画面里有三条命令和结束那一行
+      await b.js(`document.querySelector('.modal-dialog .modal-footer .aud-modal-lead').click(); true`);
+      await b.waitFor(`!!document.querySelector('.replay-dialog .xterm-rows') && document.querySelectorAll('.replay-dialog .replay-tick').length === 3`, 10_000, '回放弹窗');
+      await b.waitFor(
+        `(() => {
+          document.querySelector('.replay-dialog .replay-track')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+          return /任务结束/.test(document.querySelector('.replay-dialog .xterm-rows')?.textContent || '');
+        })()`,
+        10_000,
+        '回放到最后',
+      );
+      const replay = await b.js(`(() => {
+        const dlg = document.querySelector('.replay-dialog');
+        return {
+          xl: dlg.classList.contains('modal-xl'),
+          title: dlg.querySelector('.modal-title')?.textContent || '',
+          footer: [...dlg.querySelectorAll('.modal-footer button')].map((x) => x.textContent.trim()),
+          width: dlg.offsetWidth,
+          screen: [...dlg.querySelectorAll('.xterm-rows > div')].map((x) => x.textContent.replace(/\\s+$/, '')).filter(Boolean),
+        };
+      })()`);
+      assert.equal(replay.xl, true);
+      assert.equal(replay.title, '任务回放');
+      assert.deepEqual(replay.footer, ['关闭']);
+      // 比布局宽度（offsetWidth）：弹窗打开时有缩放动画，getBoundingClientRect 量到的是动画中的大小
+      assert.ok(Math.abs(replay.width - detail.width) < 1, `回放 ${replay.width}px，任务详情 ${detail.width}px`);
+      const screen = replay.screen.join('\n');
+      for (const want of [`PASS disk ${mark}`, 'WARN swap', '$ echo oops >&2; exit 3', 'oops', 'exit 3', '$ uname -s', 'Linux', '任务结束：3 步 · 失败 1']) {
+        assert.ok(screen.includes(want), `回放画面里有「${want}」：\n${screen}`);
+      }
+      assert.ok(!/\x1b|\[[0-9;]*m|title/.test(screen.replace(/\$ printf .*/, '')), `回放画面里露出了转义序列：\n${screen}`);
+
+      // 窄屏：回放不超出屏幕，页面不横向溢出
+      await b.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+      await sleep(300);
+      const narrow = await b.js(`({ overflow: document.documentElement.scrollWidth - innerWidth, right: document.querySelector('.replay-dialog').getBoundingClientRect().right - innerWidth })`);
+      assert.ok(narrow.overflow <= 0 && narrow.right <= 0.5, `窄屏溢出 ${JSON.stringify(narrow)}`);
+
+      // 关掉回放回到任务详情，再关掉详情，那一行不再标成打开
+      await b.js(`document.querySelector('.replay-dialog .modal-footer button').click(); true`);
+      await b.waitFor(`!document.querySelector('.replay-dialog') && !!document.querySelector('.modal-dialog.modal-xl')`, 3000, '关掉回放');
+      await b.js(`[...document.querySelectorAll('.modal-dialog .modal-footer button')].find((x) => x.textContent.trim() === '关闭').click(); true`);
+      await b.waitFor(`!document.querySelector('.modal-dialog') && !document.querySelector('.aud-row.is-pop.is-open')`, 3000, '关掉任务详情');
+
+      // 看任务输出、回放都没写审计
+      const after = maxId();
+      assert.equal(after, before, `多了审计：${JSON.stringify(d1(`SELECT action, detail FROM audit WHERE id > ${before}`))}`);
+    } finally {
+      await b.close();
+      if (runId) d1(`DELETE FROM audit WHERE id = ${runId} OR parent_id = ${runId}`);
+      await api('DELETE', `/v1/admin/tokens/${tok.id}`);
+      await patchSettings({ execOutput: was });
+    }
+  });
+} else console.log('  - 跳过任务弹窗和回放的浏览器检查（找不到 Chrome，可以用 CHROME_PATH 指定）');
+
+if (CHROME) {
+  await t('身份的 Access 小标签、系统图标和系统信息、主机 CA 一栏、签发短期证书的选项（无头 Chrome）', async () => {
+    const mark = `ui-actor-${RUN}`;
+    const now = Date.now();
+    // 经 Access 服务令牌、经 MCP 的身份：页面上只显示名字，Access 缩成小标签
+    d1(`INSERT INTO audit (ts, actor, action, connection, detail, outcome, duration_ms) VALUES
+      (${now}, 'mac(fb7c73ccd7dec3bb1f34a1fde90693bd.access)/mcp', 'exec', '${C.pw}', 'echo ${mark}', 'exit=0', 5)`);
+    ok(await api('POST', '/v1/admin/test', { json: { connection: C.pw, sysinfo: true } }));
+    const tr = await api('POST', '/v1/admin/host-cas', {
+      json: { name: `ui-ca-${RUN}`, publicKey: fx('id_ed25519.pub').trim(), hosts: ['*.ui.test'] },
+    });
+    ok(tr, 201);
+    const b = await openChrome();
+    try {
+      await b.send('Page.navigate', { url: `${U}/#/login` });
+      await b.waitFor(`document.readyState === 'complete'`, 10_000, '登录页');
+      await b.js(
+        `window.__stale = true; sessionStorage.setItem('cfssh.adminToken', ${JSON.stringify(admin.token)}); localStorage.setItem('cfssh.lang', 'zh'); history.replaceState(null, '', '/#/audit?q=${mark}'); true`,
+      );
+      await b.send('Page.reload', { ignoreCache: true });
+      await b.waitFor(`!window.__stale && !!document.querySelector('.aud-row .actor-via')`, 15_000, '审计页的 Access 标签');
+      const actor = await b.js(`(() => {
+        const a = document.querySelector('.aud-row .actor');
+        return { name: a.firstChild.textContent, tag: a.querySelector('.actor-via').textContent, tip: a.querySelector('.actor-via').dataset.tip };
+      })()`);
+      assert.deepEqual(actor, { name: 'mac/mcp', tag: 'Access fb7c…', tip: 'fb7c73ccd7dec3bb1f34a1fde90693bd.access' });
+
+      // 机器列表：名字前的系统图标，悬停看系统和架构
+      await b.js(`location.hash = '#/machines'; true`);
+      await b.waitFor(`[...document.querySelectorAll('.machine-name-link')].some((a) => a.textContent === ${JSON.stringify(C.pw)} && a.querySelector('.os-mark svg'))`, 15_000, '系统图标');
+      const tip = await b.js(`[...document.querySelectorAll('.machine-name-link')].find((a) => a.textContent === ${JSON.stringify(C.pw)}).querySelector('.os-mark').dataset.tip`);
+      assert.match(tip, /^Debian GNU\/Linux \d+.* · \S+$/);
+
+      // 详情页：系统、架构两行
+      await b.js(`location.hash = '#/machines/${encodeURIComponent(C.pw)}'; true`);
+      await b.waitFor(`!!document.querySelector('.sysinfo-line .os-icon')`, 15_000, '详情页的系统');
+      const rows = await b.js(`Object.fromEntries([...document.querySelectorAll('.kv-grid dt')].map((d) => [d.textContent, d.nextElementSibling.textContent]))`);
+      assert.match(rows['系统'], /^Debian GNU\/Linux/);
+      assert.match(rows['架构'], /^(x86_64|aarch64|arm64)$/);
+
+      // 指纹页：主机 CA 一栏，列出名字、负责的主机
+      await b.js(`location.hash = '#/known-hosts'; true`);
+      await b.waitFor(`[...document.querySelectorAll('.ca-card tr')].some((r) => r.textContent.includes(${JSON.stringify(`ui-ca-${RUN}`)}))`, 15_000, '主机 CA 一栏');
+      const caRow = await b.js(`[...document.querySelectorAll('.ca-card tbody tr')].find((r) => r.textContent.includes(${JSON.stringify(`ui-ca-${RUN}`)})).textContent`);
+      assert.ok(caRow.includes('*.ui.test') && caRow.includes('ssh-ed25519'), caRow);
+
+      // 机器表单：选密钥库后有「直接用这把密钥 / 签发短期证书」
+      await b.js(`location.hash = '#/machines/new'; true`);
+      await b.waitFor(`!!document.querySelector('input[name="authMode"][value="keyId"]')`, 15_000, '新增机器表单');
+      await b.js(`document.querySelector('input[name="authMode"][value="keyId"]').click(); true`);
+      await b.waitFor(`document.querySelectorAll('input[name="keyUse"]').length === 2`, 5000, '登录方式');
+      const keyUse = await b.js(`[...document.querySelectorAll('input[name="keyUse"]')].map((i) => [i.value, i.checked, i.closest('label').textContent])`);
+      assert.deepEqual(keyUse, [
+        ['direct', true, '直接用这把密钥'],
+        ['cert', false, '签发短期证书'],
+      ]);
+    } finally {
+      await b.close();
+      d1(`DELETE FROM audit WHERE detail = 'echo ${mark}'`);
+      await api('DELETE', `/v1/admin/host-cas/${tr.data.id}`);
+    }
+  });
+} else console.log('  - 跳过身份标签、系统信息和主机 CA 的浏览器检查（找不到 Chrome，可以用 CHROME_PATH 指定）');
 
 // ---------- 清理 ----------
 for (const name of Object.values(C)) await api('DELETE', `/v1/admin/connections/${encodeURIComponent(name)}`);

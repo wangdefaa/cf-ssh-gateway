@@ -7,6 +7,6 @@ ADMIN_TOKEN=
 
 # 可选，一般不用填：在管理网页上配置 VPC 网络绑定时才需要，而且只在开了 Cloudflare Access 时生效（见 docs/deploy.md）。
 # 线上用 wrangler secret put 设置；这里保持注释，一键部署时就不会让你填。
-# CF_API_TOKEN 是 Cloudflare API Token，权限只给 Account → Workers Scripts → Edit；CF_ACCOUNT_ID 是账号 id。
+# CF_API_TOKEN 是 Cloudflare API Token，权限给单个网关 Worker 的 Individual Workers → Editor（旧界面回退到本账号 Account → Workers Scripts → Edit），再加 Account → Connectivity Directory → Bind；CF_ACCOUNT_ID 是账号 id。
 # CF_API_TOKEN=
 # CF_ACCOUNT_ID=

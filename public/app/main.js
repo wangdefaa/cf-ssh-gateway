@@ -1,5 +1,6 @@
 // 应用入口：hash 路由、鉴权启动与左侧边栏外框
 
+import { aliasOf, setActorAliases } from './aliases.js';
 import { clearToken, getToken, onUnauthorized, ssoWhoami, whoami } from './api.js';
 import { clear, closeAllModals, h, initRadioGroups, initSelects, initTooltips, logoMark, renderLoading, svgIcon, toast } from './dom.js';
 import { getThemePref, isSidebarCollapsed, setSidebarCollapsed, setThemePref } from './prefs.js';
@@ -478,10 +479,22 @@ function buildChrome({ lamp = true } = {}) {
   return { sidebar, topbar, tabbar };
 }
 
+/** 登录成功：记下是谁，用户名映射随 whoami 一起到 */
+function setUser(info) {
+  currentUser = info;
+  setActorAliases(info.actorAliases);
+}
+
 function updateSidebarUser() {
   if (!currentUser) return;
-  const name = currentUser.name || 'admin';
-  for (const el of userNameEls) el.textContent = name;
+  const raw = currentUser.name || 'admin';
+  // 自己的身份配了用户名映射时显示起的名字，悬停看原来的
+  const name = aliasOf(raw) || raw;
+  for (const el of userNameEls) {
+    el.textContent = name;
+    if (name !== raw) el.title = raw;
+    else el.removeAttribute('title');
+  }
   for (const el of avatarEls) el.textContent = (Array.from(name)[0] || 'A').toUpperCase();
   if (verLabelEl) {
     const v = currentUser.version ? String(currentUser.version) : '';
@@ -536,6 +549,7 @@ function logout(notice = null) {
   clearToken();
   clearExecHistory();
   currentUser = null;
+  setActorAliases([]);
   justCreatedMachine = null;
   pendingLoginNotice = notice;
   withViewTransition(
@@ -575,6 +589,8 @@ function createContext(route, seq) {
     query: route.query,
     navigate,
     isCurrent: () => seq === renderSeq,
+    // 设置页改了用户名映射：侧边栏里自己的名字跟着换
+    refreshUser: updateSidebarUser,
     openTerminal: (machineName) => {
       if (!shellMounted) mountShell();
       terminalManager.openSession(machineName);
@@ -617,7 +633,7 @@ function dispatchRoute() {
         // 登录卡片淡出、外框淡入，logo 从中间落到左上角。数据很快回来的话等它一下，新画面一出来就是完整的
         withViewTransition(
           async () => {
-            currentUser = info;
+            setUser(info);
             viaTransition = true;
             try {
               navigateNow(target);
@@ -781,7 +797,7 @@ async function boot() {
     try {
       const info = await ssoWhoami();
       if (info && info.admin === true && info.sso === true) {
-        currentUser = info;
+        setUser(info);
         if (!location.hash || location.hash === '#' || location.hash === '#/' || location.hash === '#/login') {
           location.hash = '#/overview';
         } else {
@@ -805,7 +821,7 @@ async function boot() {
   try {
     const info = await whoami(saved).finally(() => clearTimeout(checking));
     if (info && info.admin === true) {
-      currentUser = info;
+      setUser(info);
       if (!location.hash || location.hash === '#' || location.hash === '#/') {
         location.hash = '#/overview';
       } else {

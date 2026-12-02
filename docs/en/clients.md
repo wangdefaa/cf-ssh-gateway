@@ -2,85 +2,125 @@
 
 [中文](../clients.md) | English
 
-The command line, MCP and the HTTP API all authenticate with a token, which you issue on the admin page's Tokens page. Issue one per device or client, so its name goes into the audit log and you can revoke it on its own. A token can be limited to certain machines and to a command allowlist or denylist (these apply together with the machine's own lists; if either side has an allowlist, the file API is turned off). It can also have an expiry and a maximum number of uses. A token cannot sign in to the admin page and cannot open a terminal.
+The CLI, MCP, and HTTP API all authenticate with API tokens issued on the Tokens page. Issue one per device or client so each name appears in the audit log and can be revoked independently. Tokens can be restricted by machine list, regex command allowlist/denylist (combined with machine rules; either allowlist disables file endpoints), expiry time, and use limit. Tokens cannot sign in to the admin UI or open web terminals.
 
 ## Expiry and use limits
 
-- Once expired, every request returns 401 `{"error": "token 已过期"}` (separate from `token 无效`).
-- Uses count per machine operation: `exec`, `trust-host`, `upload/prepare`, `download`, `fs/mkdirp`, and the MCP tools `ssh_exec`, `ssh_read_file`, `ssh_write_file` and `ssh_trust_host` each count once, even when refused or failed. Listing machines, `whoami`, `fs/stat`, `fs/walk`, upload chunks and `session/close` do not count.
-- In `cfssh` terms: `exec` counts once; a single-file `upload` counts once (the prepare), and `--recursive` counts once per file plus once per directory (including the target directory itself); `download` counts once per file. Each retry after an interruption, or after the gateway asks for a new prepare, counts again.
-- When the uses run out, those operations return 403 `{"error": "token 的使用次数已用完"}`, and MCP returns `错误 403: token 的使用次数已用完`; `fs/stat` and `fs/walk` also return 403. Listing machines, `whoami` and `session/close` still work.
-- Upload chunks do not count, but they are accepted only for uploads this token prepared itself, so an upload prepared with the last use can still finish.
-- Retrying does not help with either error: someone has to extend the expiry, raise the limit or issue a new token on the admin page. `cfssh` prints an extra hint line under the error (`--json` adds a `hint` field).
+Expired tokens receive HTTP 401 `{"error": "token 已过期"}` (distinct from invalid/revoked tokens).
+
+Use limits count machine operations: `exec`, starting a background command (`jobs`), `trust-host`, `upload/prepare`, `download`, `fs/mkdirp`, and the MCP tools `ssh_exec`, `ssh_job_start`, `ssh_read_file`, `ssh_write_file`, and `ssh_trust_host`. Denied or failed calls still count. Listing machines, `whoami`, `fs/stat`, `fs/walk`, upload chunks, `session/close`, starting/ending tasks (`runs`), and polling/stopping background commands do not count.
+
+In `cfssh`: `exec` and `job start` count as 1 each; single-file `upload` is 1; `--recursive` upload counts 1 per file plus 1 per directory (including the destination); `download` is 1 per file; resuming or re-preparing counts again.
+
+Once exhausted, all counted endpoints plus `fs/stat` and `fs/walk` return HTTP 403 `{"error": "token 的使用次数已用完"}` (MCP: `错误 403: token 的使用次数已用完`). Listing machines, `whoami`, and `session/close` keep working, and an upload already prepared before hitting the limit can finish its chunks. Retrying will not help; an admin must extend the expiry, raise the limit, or issue a new token (`cfssh` prints a hint, or puts it in `hint` with `--json`).
 
 ## cfssh and the Skill
 
-`skills/cf-ssh-gateway/` contains `SKILL.md`, which the AI reads, and the single-file client `scripts/cfssh.py` (Python 3.8+, standard library only, no dependencies). It reaches the gateway through `HTTPS_PROXY` and the system proxy, and connects directly to local addresses.
+`skills/cf-ssh-gateway/` ships `SKILL.md` for AI agents and the standalone `scripts/cfssh.py` CLI (Python 3.8+, standard library only). It honors `HTTPS_PROXY` and system proxies, bypassing them for localhost.
 
-To install, send the install prompt from the [README](../../README.en.md#3-connect-your-ai) (or the admin Help page) to your agent. You paste the token yourself by running `init` in your terminal. Below, `cfssh` means `python3 <skill dir>/scripts/cfssh.py`:
+Send the install prompt from [README.en.md](../../README.en.md#3-connect-your-ai) (or the Help page) to your agent, then paste the token locally via `init`. Below, `cfssh` stands for `python3 <skill dir>/scripts/cfssh.py`:
 
 ```bash
-cfssh init --url https://cf-ssh-gateway.<subdomain>.workers.dev --token-stdin
+cfssh init --url https://cf-ssh-gateway.<your-subdomain>.workers.dev --token-stdin
 cfssh list
 cfssh exec web-1 "uptime"
 ```
 
 | Command | Description |
 |---|---|
-| `list [--group g] [--tag t]` | List the machines you can access |
-| `exec [options] <machine> "<command>"` | Run on the remote machine. Options: `--json --timeout <ms> --directory <dir> --pty --no-pty --sudo --su --command-file <file> --no-cache --cache-ttl <ms>` |
-| `upload [--recursive] <machine> <local> <remote>` | Upload, with resume |
-| `download [--recursive] <machine> <remote> <local>` | Download, with resume |
-| `trust-host --fingerprint SHA256:... <machine>` | Register the host key (check the fingerprint on the target machine first) |
-| `stop-daemon [machine]` | Close the SSH connections the gateway has cached |
-| `whoami` | The current token's name, expiry and uses so far (JSON) |
-| `admin list\|put\|rm\|probe\|known-hosts\|forget-host\|audit` | Admin commands, need the admin token |
+| `list [--group g] [--tag t]` | List accessible machines |
+| `exec [options] <machine> "<cmd>"` | Run a command: `--json --timeout <ms> --directory <dir> --pty --no-pty --sudo --su --command-file <file> --no-cache --cache-ttl <ms>` |
+| `upload [--recursive] <machine> <local> <remote>` | Upload with resume; keeps the file mode when overwriting |
+| `download [--recursive] <machine> <remote> <local>` | Download with resume |
+| `run start <machine> "<purpose>"` / `run end <run id>` | Start or end a task (JSON) |
+| `job start [options] <machine> "<cmd>"` | Start a long-running background command (same options as `exec`; `--timeout` defaults to 30m, max 4h) |
+| `job wait <machine> <job id>` | Stream output until exit (same exit code as `exec`) |
+| `job poll [--wait <ms>] [--stdout-offset N] [--stderr-offset N] <machine> <job id>` | Fetch the next slice of output (JSON) |
+| `job stop <machine> <job id>` | Kill a background command |
+| `trust-host --fingerprint SHA256:... <machine>` | Register a host key after verifying its fingerprint |
+| `stop-daemon [machine]` | Close cached SSH sessions on the gateway |
+| `whoami` | Current token name, expiry, and use count (JSON) |
+| `admin list\|put\|rm\|probe\|known-hosts\|forget-host\|audit` | Admin commands (requires admin token) |
 
-Put options before the machine name, and wrap the command in quotes.
+Options must come before the machine name, and commands must be quoted. Pass `--run <run id>` to `exec`, `job start`, `upload`, or `download` to attach the step to a task.
 
 ### client.json
 
-The default path is `~/.cf-ssh-gateway/client.json` (mode 600). Change it with `CFSSH_CONFIG`. `init` writes only `url` and `token`; add the others by hand if you need them. Environment variables with the same meaning take precedence.
+Default path is `~/.cf-ssh-gateway/client.json` (mode 600), overridable via `CFSSH_CONFIG`. `init` writes `url` and `token`; add other fields manually. `init --force` replaces those two and keeps the fields you added. Environment variables take precedence.
 
 | Field | Environment variable | Description |
 |---|---|---|
-| `url` | `CFSSH_URL` | Gateway URL. Must be https (except local), redirects are not followed |
-| `token` | `CFSSH_TOKEN` | Gateway token |
-| `adminToken` | `CFSSH_ADMIN_TOKEN` | Optional, used only by `cfssh admin`. Do not leave it in AI config long term |
-| `accessClientId` | `CFSSH_ACCESS_CLIENT_ID` | Optional, Cloudflare Access service token ID |
-| `accessClientSecret` | `CFSSH_ACCESS_CLIENT_SECRET` | Optional, Cloudflare Access service token secret |
+| `url` | `CFSSH_URL` | Gateway URL, must be HTTPS (except localhost), no redirects |
+| `token` | `CFSSH_TOKEN` | Gateway API token |
+| `adminToken` | `CFSSH_ADMIN_TOKEN` | Optional, for `cfssh admin` only; keep out of routine AI configs |
+| `accessClientId` | `CFSSH_ACCESS_CLIENT_ID` | Optional Cloudflare Access service token ID |
+| `accessClientSecret` | `CFSSH_ACCESS_CLIENT_SECRET` | Optional Cloudflare Access service token secret |
 
 ## MCP
 
-The endpoint is `POST /mcp`: stateless Streamable HTTP that returns JSON directly.
+Endpoint: `POST /mcp` (stateless Streamable HTTP returning JSON).
 
-It offers 5 tools: `ssh_list_connections`, `ssh_exec` (supports `privilege: "sudo" | "su"`), `ssh_read_file`, `ssh_write_file` (1 MiB limit, no overwrite by default) and `ssh_trust_host`.
+Provides 10 tools: `ssh_list_connections`, `ssh_exec` (supports `privilege: "sudo" | "su"`), `ssh_read_file`, `ssh_write_file` (1 MiB cap, refuses overwrite by default; keeps the file mode when overwriting), `ssh_trust_host`, task tools `ssh_run_start` and `ssh_run_end`, and background command tools `ssh_job_start`, `ssh_job_poll`, and `ssh_job_stop`. `ssh_exec`, `ssh_job_start`, `ssh_read_file`, and `ssh_write_file` accept an optional `runId`.
+
+To edit an existing file without clobbering concurrent changes, copy the `sha256: …` line returned by `ssh_read_file` into `ssh_write_file`'s `expectSha256` (no `overwrite` needed). The gateway checks the remote hash before writing and again before replacing; any mismatch returns 409 with the current hash and leaves the file untouched. SFTP cannot make the swap strictly atomic between checks, and the check caps at 8 MiB.
 
 ```bash
-claude mcp add --transport http cf-ssh https://cf-ssh-gateway.<subdomain>.workers.dev/mcp \
+claude mcp add --transport http cf-ssh https://cf-ssh-gateway.<your-subdomain>.workers.dev/mcp \
   --header "Authorization: Bearer <token>"
 ```
 
-Custom connectors on the claude.ai web app require OAuth, which is not supported yet. If Access is set up, add the two service token headers; see [access.md](access.md#cli-and-mcp).
+Custom connectors on claude.ai require OAuth and are not supported yet. Behind Access, add the two service token headers from [access.md](access.md#cli-and-mcp).
 
 ## HTTP API
 
-Send `Authorization: Bearer <token>` with each request. For the admin API (`/v1/admin/*`) and the terminal WebSocket, see [web-ui-api.md](web-ui-api.md).
+Send `Authorization: Bearer <token>`. Admin endpoints (`/v1/admin/*`) and the terminal WebSocket are in [web-ui-api.md](web-ui-api.md).
 
 | Endpoint | Description |
 |---|---|
-| `GET /v1/connections?group=&tag=` | List the machines you can access |
-| `POST /v1/exec` | `{connection, command, directory?, timeoutMs?, pty?, privilege?, noCache?, cacheTtl?}` → `{exitCode, stdout, stderr, timedOut, abnormal, truncated, signal?}`. Each output stream is capped at 2 MiB |
-| `POST /v1/trust-host` | `{connection, fingerprint, keyType?}` registers the host key |
+| `GET /v1/connections?group=&tag=` | List accessible machines |
+| `POST /v1/exec` | `{connection, command, directory?, timeoutMs?, pty?, privilege?, noCache?, cacheTtl?}` → `{exitCode, stdout, stderr, timedOut, abnormal, truncated, signal?}`, 2 MiB cap per stream |
+| `POST /v1/jobs` | Same body as `exec` (`timeoutMs` default 30m, max 4h) → 201 `{job, timeoutMs}` |
+| `POST /v1/jobs/poll` | `{connection, job, stdoutOffset?, stderrOffset?, waitMs?}` → `{job, state, exitCode, signal?, durationMs, stdout, stderr, stdoutOffset, stderrOffset, stdoutTotal, stderrTotal, stdoutSkipped, stderrSkipped, more}` |
+| `POST /v1/jobs/stop` | `{connection, job}` → same shape plus `stopped` (`true` if stopped now, `false` if already finished) |
+| `POST /v1/runs` | `{connection, purpose?}` → 201 `{run, idleTimeoutMs, maxDurationMs, maxSteps}` |
+| `POST /v1/runs/end` | `{run}` → `{run, steps, failed, denied, reason, durationMs}` |
+| `POST /v1/trust-host` | `{connection, fingerprint, keyType?}` register a host key |
 | `POST /v1/upload/prepare` | `{connection, path, size, mtime, fileId}` → `{offset}` |
-| `PUT /v1/upload?connection&path&size&mtime&fileId&offset&final` | Commit a data chunk starting at offset (32 MiB per chunk) |
-| `GET /v1/download?connection&path&offset` | Streaming download. The response headers carry `x-file-size`, `x-file-mtime` and `x-offset` |
-| `POST /v1/fs/stat` `/v1/fs/mkdirp` `/v1/fs/walk` | `{connection, path}` gets metadata, creates directories, walks a tree |
-| `POST /v1/session/close` | `{connection?}` closes cached connections; without it, closes all |
-| `GET /v1/whoami` | The current token's name, whether it is an admin, and the version. Tokens issued on the web page also return `expiresAt` (millisecond timestamp, `null` means never), `maxUses` (`null` means unlimited) and `useCount` |
+| `PUT /v1/upload?connection&path&size&mtime&fileId&offset&final` | Upload a chunk from `offset` (32 MiB per chunk) |
+| `GET /v1/download?connection&path&offset` | Stream download; headers carry `x-file-size`, `x-file-mtime`, `x-offset` |
+| `POST /v1/fs/stat` `/v1/fs/mkdirp` `/v1/fs/walk` | `{connection, path}` stat, mkdir -p, or walk directory |
+| `POST /v1/session/close` | `{connection?}` close cached session (all in scope if omitted) |
+| `GET /v1/whoami` | Token name, admin flag, version; D1 tokens add `expiresAt` (`null` if never), `maxUses` (`null` if unlimited), `useCount` |
+
+Pass `run` in the body (or query string) of `exec`, `jobs`, `upload/prepare`, `download`, `fs/mkdirp`, `fs/walk`, and `PUT /v1/upload` to group the call under a task.
+
+## Tasks
+
+Group multi-step work on a single machine into one collapsible entry in the audit log. Skip tasks for one-off commands.
+
+1. `POST /v1/runs` writes an `action=run` entry (`purpose` max 120 chars, whitespace collapsed) without touching the machine or counting as a use. The machine must exist in the token's scope, and exhausted tokens cannot open tasks.
+2. Subsequent calls pass `run`. Before counting a use or writing `started`, the gateway checks that the task belongs to the exact same audit identity (a CLI task cannot be used over MCP), targets the same machine, is still open and within time limits, and has fewer than 500 steps. Mismatched identity or missing task returns 404; other violations return 409, logging a failed entry without consuming a use or falling back to standalone execution.
+3. `POST /v1/runs/end` writes the summary (`steps`, `failed`, `denied`) and duration. Only the creator can end it; repeating the call returns the same summary.
+
+Every step still gets a normal audit row, use count, and policy check with `parent_id` pointing to the task. Tasks close automatically after 15 minutes idle (measured from when the last step finished, or from the start if there are none; a task is never idle while a step is still running) or 4 hours total (`reason`: `idle`, `expired`, or `end`), and summaries are filled in on audit listing, next task start on the same machine, or daily cleanup. Upload chunks skip the idle check and attach on completion/error only if ownership matches and the task is within its 4-hour limit. A step that finishes after its task has closed (a background command, for example) triggers a recount of the summary.
+
+## Background commands
+
+Use background commands for builds, installs, or backups that would outlive a single HTTP or MCP request timeout.
+
+1. `POST /v1/jobs` runs the same checks, use count, and audit as `exec`, returning 201 once the command has started on the remote host (past any privilege password prompt).
+2. `POST /v1/jobs/poll` returns up to 128 KiB per stream from the given offsets; pass back the returned `stdoutOffset` and `stderrOffset` next time. If `more` is `true`, poll again immediately. `waitMs` (up to 25s) long-polls for new output or completion.
+3. Finished jobs report `state` as `exited` (with `exitCode`), `timeout`, `stopped`, or `abnormal` (connection lost).
+4. `POST /v1/jobs/stop` sends `KILL` to the command's process group and closes the channel, waiting up to 10s to settle.
+
+Only the exact audit identity that started a job can poll or stop it (even an admin token gets 404 for another identity's job); a token reissued under the same name after revocation cannot pick up tasks or jobs from the old one. Up to 4 concurrent jobs per machine (429 if full). Each stream keeps only the latest 1 MiB in memory (`stdoutSkipped` / `stderrSkipped` report dropped bytes if you poll too slowly); with command output retention enabled, the first 2 MiB per stream are saved like `exec`.
+
+Finished results stay available for 10 minutes (up to the latest 8) before returning 404. While a job runs, `session/close` leaves that machine's cached session open; editing the machine's address, credentials, or route, deleting it, or removing its host fingerprint or host CA stops running jobs (recorded as `abnormal`).
+
+In the audit log, a background command is a regular `exec` entry (stopped jobs record `stopped`, counted as a failure). While a job runs, the DO wakes every 30s to stay alive and incurs DO duration charges. A gateway restart or new deployment drops in-flight jobs (poll returns 404, and the remote process may keep running); the next time the instance wakes it marks their audit rows `abnormal`. When attached to a task, the task is not idle while the job runs; the idle clock starts when it ends. A job using privilege escalation waits at most 60 seconds to start executing and returns 504 otherwise (for example when the host asks for a second factor).
 
 ## Privilege escalation and jump hosts
 
-Privilege escalation must first be turned on in the machine's settings (you can see it in the `privilegeEnabled` field of `list`). Once on, use `--sudo` / `--su` or the `privilege` parameter to run non-interactively as the configured target user (root by default). The gateway types the password. A wrong password, a missing password or missing permission returns 403 and the command does not run. For limits and risks, see [security.md](security.md#privilege-escalation).
+Privilege escalation must be enabled per machine (`privilegeEnabled` in `list`). Pass `--sudo` / `--su` or `privilege` to run non-interactively as the configured target user (default `root`) with gateway-supplied passwords. Missing/wrong passwords or denied permissions return 403 without running the command; see [security.md](security.md#privilege-escalation).
 
-Jump hosts are configured only on the gateway side; clients use them the same way as direct connections. When a hop returns 412 / 409, the error carries `hop` (the name of the failing jump host, or `null` for the target machine itself) and that hop's `host` / `port`. If a jump host has no registered fingerprint, run `trust-host` against that jump host directly.
+Jump hosts are configured on the gateway only; clients invoke the target machine normally. On 412 or 409 along the chain, the error includes `hop` (jump machine name, or `null` for the target itself), `host`, and `port`; run `trust-host` directly against the failing jump host.

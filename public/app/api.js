@@ -144,10 +144,11 @@ export function deleteConnection(name) {
   });
 }
 
-export function testConnection(connection) {
+/** sysinfo：顺带读系统和架构（读 /etc/os-release、执行 uname -m，审计里写明） */
+export function testConnection(connection, { sysinfo = false } = {}) {
   return apiFetch('/v1/admin/test', {
     method: 'POST',
-    body: { connection },
+    body: sysinfo ? { connection, sysinfo: true } : { connection },
   });
 }
 
@@ -216,6 +217,20 @@ export function deleteKnownHost({ host, port, keyType }) {
     method: 'POST',
     body,
   });
+}
+
+// 主机 CA
+export function listHostCas() {
+  return apiFetch('/v1/admin/host-cas');
+}
+
+/** payload：{ name, publicKey, hosts? }（hosts 不给时用 @cert-authority 行里的） */
+export function addHostCa(payload) {
+  return apiFetch('/v1/admin/host-cas', { method: 'POST', body: payload });
+}
+
+export function deleteHostCa(id) {
+  return apiFetch(`/v1/admin/host-cas/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
 // 密钥库
@@ -349,6 +364,12 @@ export function finishAuditExport({ id, rows, status }) {
  */
 export function getExecOutput(id) {
   return apiFetch(`/v1/admin/audit/exec-output?id=${encodeURIComponent(id)}`);
+}
+
+/** 任务里一步留存的输出（run 是任务记录的 id，id 是那一步），返回的内容同 getExecOutput。只有管理身份能取，不记审计 */
+export function getRunStepOutput({ run, id }) {
+  const qs = new URLSearchParams({ run: String(run), id: String(id) });
+  return apiFetch(`/v1/admin/audit/run-output?${qs.toString()}`);
 }
 
 /**

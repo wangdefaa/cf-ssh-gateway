@@ -254,6 +254,71 @@ t('子记录（parent_id IS NOT NULL）不算进活动、排行和最近失败',
   db.close();
 });
 
+t('任务：数里面的步骤不数任务本身；步骤按自己的时间算；窗口前开的任务里、落在窗口内的步骤也算', () => {
+  const db = makeDb();
+  const now = Date.UTC(2026, 11, 2, 10, 15, 0);
+  const w = rangeWindow('24h', now);
+
+  // 窗口里开的任务：三步，一步失败，一步被拒绝
+  const runId = insertAudit(db, { ts: now - 60_000, actor: 'cli', action: 'run', connection: 'web-1', detail: '升级', outcome: 'started' });
+  insertAudit(db, { ts: now - 50_000, actor: 'cli', action: 'exec', connection: 'web-1', outcome: 'exit=0', parentId: runId });
+  insertAudit(db, { ts: now - 40_000, actor: 'cli', action: 'exec', connection: 'web-1', outcome: 'exit=2', parentId: runId });
+  insertAudit(db, { ts: now - 30_000, actor: 'cli', action: 'read-file', connection: 'web-1', outcome: 'error 403: 命令未命中白名单，拒绝执行', parentId: runId });
+  // 窗口开始前 2 小时开的任务：一步在窗口前（不算），一步在窗口里（算）
+  const early = insertAudit(db, { ts: w.from - 2 * HOUR_MS, actor: 'cli', action: 'run', connection: 'db-1', outcome: 'steps=2 failed=0 denied=0' });
+  insertAudit(db, { ts: w.from - HOUR_MS, actor: 'cli', action: 'exec', connection: 'db-1', outcome: 'exit=0', parentId: early });
+  const inWin = insertAudit(db, { ts: w.from + HOUR_MS, actor: 'cli', action: 'exec', connection: 'db-1', outcome: 'exit=1', parentId: early });
+  // 普通的顶层记录照常算
+  insertAudit(db, { ts: now - 20_000, actor: 'admin', action: 'conn.update', connection: 'web-1', outcome: 'ok' });
+
+  for (const bound of [true, false]) {
+    const sum = summarize(db, w, bound);
+    assert.deepEqual(sumTotals(sum.activity), { ok: 2, fail: 3, running: 0 }, `useIdBound=${bound}`);
+    assert.deepEqual(sum.topActions, [
+      { action: 'exec', count: 3 },
+      { action: 'conn.update', count: 1 },
+      { action: 'read-file', count: 1 },
+    ]);
+    assert.ok(!sum.topActions.some((a) => a.action === 'run'), '任务本身不算');
+    assert.deepEqual(sum.topMachines, [
+      { name: 'web-1', count: 4, fail: 2 },
+      { name: 'db-1', count: 1, fail: 1 },
+    ]);
+    const rf = runAll(db, recentFailuresSql(w, 10, bound));
+    assert.deepEqual(
+      rf.map((r) => [r.action, r.parent_id]),
+      [
+        ['exec', early],
+        ['read-file', runId],
+        ['exec', runId],
+      ],
+      '按 id 倒序',
+    );
+    assert.equal(rf[0].id, inWin);
+  }
+  db.close();
+});
+
+t('任务的结果分类：结束后有失败或被拒绝的步骤算失败，全部成功算成功，进行中算进行中', () => {
+  const db = makeDb();
+  const now = Date.UTC(2026, 11, 2, 10, 15, 0);
+  const rows = [
+    ['steps=3 failed=0 denied=0', 'success'],
+    ['steps=3 failed=0 denied=0 idle', 'success'],
+    ['steps=12 failed=10 denied=0', 'failure'],
+    ['steps=3 failed=0 denied=2 expired', 'failure'],
+    ['steps=0 failed=0 denied=0', 'success'],
+    ['started', 'running'],
+  ];
+  rows.forEach(([outcome], i) => insertAudit(db, { ts: now - i * 1000, action: 'run', outcome }));
+  const cls = (outcome) =>
+    Object.entries(OUTCOME_SQL)
+      .filter(([, cond]) => db.prepare(`SELECT COUNT(*) AS n FROM audit WHERE outcome = ? AND ${cond}`).get(outcome).n > 0)
+      .map(([k]) => k);
+  for (const [outcome, want] of rows) assert.deepEqual(cls(outcome), [want], outcome);
+  db.close();
+});
+
 t('24h 正好 24 格，7d 正好 7 格；早于 from 和晚于窗口结束的记录都不算', () => {
   const db = makeDb();
   const now = Date.UTC(2026, 11, 1, 14, 20, 0);
@@ -470,8 +535,12 @@ t('id 边界：ts 与 id 同序时，带边界和不带边界的查询结果完�
       .join('\n');
     assert.match(plan, /USING INDEX audit_top/, `${name} 应走 audit_top 索引:\n${plan}`);
     assert.match(plan, /USING INDEX audit_ts/, `${name} 的边界子查询应走 audit_ts 索引:\n${plan}`);
+    // 任务记录走 audit_run 部分索引，不再扫一遍顶层记录
+    assert.match(plan, /USING INDEX audit_run/, `${name} 找任务应走 audit_run 索引:\n${plan}`);
     if (name === 'recentFailures') {
-      assert.ok(!/USE TEMP B-TREE FOR ORDER BY/.test(plan), `recentFailures 不应额外排序:\n${plan}`);
+      // 顶层那段沿 audit_top 按 id 倒序扫、不额外排序；任务步骤那段条数少，可以排序
+      const left = plan.split('\nRIGHT')[0];
+      assert.ok(!/USE TEMP B-TREE FOR ORDER BY/.test(left), `recentFailures 的顶层记录不应额外排序:\n${plan}`);
     }
   }
   db.close();

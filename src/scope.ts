@@ -68,12 +68,16 @@ export function filterByScope<T extends { name: string }>(scope: TokenScope | nu
   return list.filter((c) => allowed.has(c.name));
 }
 
-/** 单组名单：白名单非空时必须命中其一，命中任一黑名单即拒绝。fromToken 表示这是令牌自己的名单 */
+/**
+ * 单组名单：白名单非空时必须命中其一，命中任一黑名单即拒绝。fromToken 表示这是令牌自己的名单。
+ * 黑名单里的 . 也匹配换行（s 标志）：多行命令在换行处断开，`curl.*\|.*sh` 这类规则就拦不住了。
+ * 白名单不加：. 不匹配换行，`^ls .*$` 才不会放过后面另起一行的命令
+ */
 function checkOne(policy: CommandPolicy, command: string, fromToken: boolean): string | null {
   if (policy.whitelist.length > 0 && !policy.whitelist.some((p) => new RegExp(p).test(command))) {
     return fromToken ? '命令未命中令牌的白名单，拒绝执行' : '命令未命中白名单，拒绝执行';
   }
-  if (policy.blacklist.some((p) => new RegExp(p).test(command))) {
+  if (policy.blacklist.some((p) => new RegExp(p, 's').test(command))) {
     return fromToken ? '命令命中令牌的黑名单，拒绝执行' : '命令命中黑名单，拒绝执行';
   }
   return null;

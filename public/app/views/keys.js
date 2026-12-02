@@ -1,5 +1,6 @@
 // 密钥库页：生成 ed25519、导入私钥、查看/复制公钥、一键安装到机器、删除
 
+import { actorLabel } from '../actor.js';
 import { createKey, deleteKey, installKey, listConnections, listKeys } from '../api.js';
 import {
   alertSlot,
@@ -635,7 +636,7 @@ export function renderKeys(container, ctx) {
                     'td',
                     { dataset: { label: t('创建时间') } },
                     h('div', { class: 'mono nowrap small' }, formatTime(k.createdAt)),
-                    k.createdBy ? h('div', { class: 'text-subtle small' }, k.createdBy) : null,
+                    k.createdBy ? h('div', { class: 'text-subtle small' }, actorLabel(k.createdBy)) : null,
                   ),
                   h(
                     'td',

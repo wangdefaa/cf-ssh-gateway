@@ -2,49 +2,50 @@
 
 [中文](../access.md) | English
 
-Put Cloudflare Access in front of the gateway. Requests that fail verification never reach the gateway. The Worker also checks the JWT signature itself, so hitting the preview address directly, bypassing your domain, is refused too.
+Put Cloudflare Access in front of the gateway. Unauthenticated requests never reach it, and the Worker verifies the Access JWT signature itself so preview URLs cannot bypass it either.
 
 ## Create an Access application
 
-1. Go to Zero Trust → Access controls → Applications → Add an application, and choose "Self-hosted and private".
-2. For the destination, choose "Public hostname" → "Switch to custom input", and enter the gateway hostname (for example `cf-ssh-gateway.<subdomain>.workers.dev`; no custom domain needed).
-3. Add an "Allow" policy that lets in your own email.
-4. Under Access controls → Service credentials, create a service token (the Client Secret is shown only once, so save it right away). Back in the application, add a "Service Auth" policy bound to it. The CLI and MCP use this token.
-5. In the application's Additional settings → Service Auth failure, turn on "Return a 401 response". When a token is invalid, clients then get a 401 instead of the HTML login page.
+1. Zero Trust → Access → Applications → Add an application → Self-hosted.
+2. Under Application domain, switch to custom input and enter the gateway hostname (e.g. `cf-ssh-gateway.<subdomain>.workers.dev`; no custom domain needed).
+3. Add an Allow policy matching your email address.
+4. Under Access → Service Auth, create a service token (save the Client Secret immediately, it is only shown once), then add a Service Auth policy on the application for CLI and MCP clients.
+5. In the application's Additional settings → Service Auth failure, enable "Return 401 response" so expired tokens get HTTP 401 instead of a login HTML page.
 
-> **Do not use "Access" in the Worker settings, and do not choose "Workers" as the destination.** Worker-level Access does not support WebSocket, so the web terminal would fail with 403.
+> **Do not use the Access toggle under Worker settings, and do not pick "Workers" as the application target.** Worker-level Access breaks WebSockets, causing web terminals to fail with 403.
 
 ## Write it to the Worker
 
-Find the team domain in Zero Trust → Settings → Team domain, and the AUD in the application's Additional settings → AUD tag:
+Find your team domain under Zero Trust → Settings → Custom Pages / Team domain, and the AUD tag under the application's Additional settings:
 
 ```bash
 npx wrangler secret put ACCESS_TEAM_DOMAIN   # e.g. myteam.cloudflareaccess.com
-npx wrangler secret put ACCESS_AUD           # the application's AUD tag
+npx wrangler secret put ACCESS_AUD           # application AUD tag
 npx wrangler secret put ACCESS_ADMIN_EMAILS  # optional, comma-separated, e.g. me@example.com
 ```
 
-`ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` must be set together. If only one is set, the gateway refuses service, so you never assume verification is on when it is not.
+`ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` must be set together. If only one is configured, the gateway refuses all requests so broken enforcement never goes unnoticed.
 
 ## Single sign-on
 
-- A person whose email is in `ACCESS_ADMIN_EMAILS` goes straight to the admin page after passing Access, with no admin token to type. The audit log records the email, and sign-out goes through `/cdn-cgi/access/logout`. Anyone not on the list still needs the admin token.
-- Only the `email` claim of the JWT counts. A service token has no email, so it can never be an admin.
-- Only same-origin page requests that carry the `X-CFSSH-Web` header are accepted (`Origin` and `Sec-Fetch-Site` are checked). This stops other sites from borrowing the Access cookie.
-- If the sign-in method is "Cloudflare account", anyone already signed in to the dashboard is let through automatically. Each signed-in user takes 1 Zero Trust seat (50 on the free plan).
+Users whose email is in `ACCESS_ADMIN_EMAILS` enter the admin UI directly after Access login without entering `ADMIN_TOKEN`. Their email is recorded in the audit log, and signing out goes to `/cdn-cgi/access/logout`. Anyone else must still provide `ADMIN_TOKEN`.
+
+SSO checks only the JWT `email` claim, so service tokens can never act as admins. SSO requests must be same-origin calls from the admin UI carrying `X-CFSSH-Web` (with `Origin` / `Sec-Fetch-Site` verified) to block cross-site cookie abuse. If you use "Cloudflare Account" as the identity provider, an active dashboard session signs you in automatically; each signed-in user takes one Zero Trust seat (50 on the free plan).
+
+You can give Access emails and service token IDs friendlier display names under Settings → Identity aliases (hover for the original). This affects UI display only; audit logs, filters, and exports keep the original identity.
 
 ## CLI and MCP
 
-Use a service token to pass Access. You still need a gateway token to use the gateway.
+Service tokens pass Cloudflare Access; you still need a gateway token for the gateway itself.
 
-For the CLI, put them in `client.json` (`accessClientId` / `accessClientSecret`), or set environment variables:
+For the CLI, add `accessClientId` and `accessClientSecret` to `client.json`, or export environment variables:
 
 ```bash
 export CFSSH_ACCESS_CLIENT_ID=<Client ID>
 export CFSSH_ACCESS_CLIENT_SECRET=<Client Secret>
 ```
 
-MCP needs two extra request headers:
+For MCP, include both headers:
 
 ```bash
 claude mcp add --transport http cf-ssh https://<gateway-domain>/mcp \

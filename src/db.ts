@@ -2,8 +2,10 @@ import type { ConnPublic, ConnRow, Env, KeyRow, PrivSecret } from './env';
 import type { ArchiveRow } from './archive';
 import type { ExecOutputMark } from './execout';
 import type { RecordingMark } from './recording';
+import { type RunCounts, type RunEndReason, type RunState, runDeadline, runDuration, runOutcome, runOverdue } from './run';
 import type { ValidConnInput } from './policy';
 import type { ScopeColumns, TokenScope } from './scope';
+import type { SysInfo } from './sysinfo';
 import { type RouteHop, b64encode, openPrivSecret, routeOf, sealPrivSecret, sealSecret, sha256 } from './crypto';
 import { networkBinding } from './network';
 import {
@@ -33,6 +35,16 @@ export { AUDIT_TS_SLACK, OUTCOME_FAILED, OUTCOME_SQL, type AuditOutcomeFilter };
 
 export async function getConn(env: Env, name: string): Promise<ConnRow | null> {
   return env.DB.prepare('SELECT * FROM connections WHERE name = ?').bind(name).first<ConnRow>();
+}
+
+/**
+ * 存测试连接时读到的系统和架构。只在机器从读取开始到现在没被改过（updated_at 不变）时写，
+ * 免得改了地址以后写进旧机器的信息。不动 updated_at。info 为 null 时清掉
+ */
+export async function saveSysinfo(env: Env, name: string, updatedAt: number, info: SysInfo | null): Promise<void> {
+  await env.DB.prepare('UPDATE connections SET sysinfo = ? WHERE name = ? AND updated_at = ?')
+    .bind(info ? JSON.stringify(info) : null, name, updatedAt)
+    .run();
 }
 
 export function toPublic(r: ConnRow): ConnPublic {
@@ -165,13 +177,14 @@ export async function upsertConn(env: Env, name: string, input: ValidConnInput, 
   }
   if (input.jumpHosts.includes(name)) throw new InputError('跳板不能是这台机器自己');
   if (input.network && !networkBinding(env, input.network)) {
-    throw new InputError(`网络 ${input.network} 没有配置：wrangler.jsonc 的 vpc_networks 里没有这个绑定`);
+    throw new InputError(`网络 ${input.network} 没有配置：当前 Worker 没有这个 VPC 绑定`);
   }
   const route = await loadRoute(env, input.jumpHosts);
   let authType: 'password' | 'key';
   let iv: string;
   let ct: string;
   let keyId: string | null = null;
+  let keyCert = false;
   const binding = { name, host: input.host, port: input.port, username: input.username, network: input.network, route };
   if (input.password !== undefined) {
     authType = 'password';
@@ -184,12 +197,15 @@ export async function upsertConn(env: Env, name: string, input: ValidConnInput, 
     authType = 'key';
     iv = ct = '';
     keyId = input.keyId;
+    keyCert = input.keyCert === true;
   } else if (existing?.key_id) {
     // 密钥库的密钥做公钥认证，换到别的主机也不会泄露私钥，所以允许直接改 host/port/username 和跳板
     authType = 'key';
     iv = ct = '';
     keyId = existing.key_id;
+    keyCert = input.keyCert ?? existing.key_cert === 1;
   } else if (existing) {
+    if (input.keyCert) throw new InputError('签发短期证书要用密钥库的密钥，先选一把密钥');
     if (targetMoved(existing, input)) {
       throw new InputError('修改 host、port、username、网络或跳板时必须重新提供 password 或 privateKey');
     }
@@ -225,10 +241,11 @@ export async function upsertConn(env: Env, name: string, input: ValidConnInput, 
     priv.sudo ? 1 : 0,
     priv.su ? 1 : 0,
     input.network,
+    keyCert ? 1 : 0,
   ];
   const cols = `host, port, username, auth_type, secret_iv, secret_ct, grp, tags, pty,
        command_whitelist, command_blacklist, updated_at, key_id, jump_hosts, privilege_enabled, sudo_user, su_user,
-       priv_iv, priv_ct, sudo_pw_set, su_pw_set, network`;
+       priv_iv, priv_ct, sudo_pw_set, su_pw_set, network, key_cert`;
   if (typeof input.expectedUpdatedAt === 'number') {
     // 防覆盖：只有 updated_at 还是打开表单时的值才更新
     const r = await env.DB.prepare(
@@ -262,7 +279,7 @@ export async function upsertConn(env: Env, name: string, input: ValidConnInput, 
        updated_at = MAX(excluded.updated_at, connections.updated_at + 1), key_id = excluded.key_id, jump_hosts = excluded.jump_hosts,
        privilege_enabled = excluded.privilege_enabled, sudo_user = excluded.sudo_user, su_user = excluded.su_user,
        priv_iv = excluded.priv_iv, priv_ct = excluded.priv_ct, sudo_pw_set = excluded.sudo_pw_set,
-       su_pw_set = excluded.su_pw_set, network = excluded.network
+       su_pw_set = excluded.su_pw_set, network = excluded.network, key_cert = excluded.key_cert
      RETURNING updated_at`,
   )
     .bind(name, ...values)
@@ -353,6 +370,45 @@ export async function deleteKnownHost(env: Env, host: string, port: number, keyT
   return r.meta.changes ?? 0;
 }
 
+// ---------- 主机 CA ----------
+
+export interface HostCaRow {
+  id: string;
+  name: string;
+  key_type: string;
+  public_key: string;
+  fingerprint: string;
+  /** JSON 数组 */
+  hosts: string;
+  comment: string;
+  added_at: number;
+  added_by: string;
+}
+
+export async function listHostCas(env: Env): Promise<HostCaRow[]> {
+  const { results } = await env.DB.prepare('SELECT * FROM host_cas ORDER BY name').all<HostCaRow>();
+  return results;
+}
+
+/** 登记主机 CA；同名或同一把公钥已经登记过时抛 InputError */
+export async function insertHostCa(env: Env, row: HostCaRow): Promise<void> {
+  try {
+    await env.DB.prepare(
+      `INSERT INTO host_cas (id, name, key_type, public_key, fingerprint, hosts, comment, added_at, added_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(row.id, row.name, row.key_type, row.public_key, row.fingerprint, row.hosts, row.comment, row.added_at, row.added_by)
+      .run();
+  } catch (e) {
+    if (isUniqueViolation(e)) throw new InputError('同名的主机 CA、或者同一把 CA 公钥已经登记过了');
+    throw e;
+  }
+}
+
+export async function deleteHostCa(env: Env, id: string): Promise<HostCaRow | null> {
+  return env.DB.prepare('DELETE FROM host_cas WHERE id = ? RETURNING *').bind(id).first<HostCaRow>();
+}
+
 export interface AuditEntry {
   actor: string;
   action: string;
@@ -360,6 +416,8 @@ export interface AuditEntry {
   detail?: string;
   outcome: string;
   durationMs?: number;
+  /** 挂在哪个任务下面（run 记录的 id，见 run.ts） */
+  parentId?: number;
 }
 
 const DETAIL_MAX = 16 * 1024;
@@ -376,9 +434,18 @@ async function compactDetail(detail: string | undefined): Promise<string | null>
 export async function audit(env: Env, e: AuditEntry): Promise<void> {
   try {
     await env.DB.prepare(
-      'INSERT INTO audit (ts, actor, action, connection, detail, outcome, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO audit (ts, actor, action, connection, detail, outcome, duration_ms, parent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     )
-      .bind(Date.now(), e.actor, e.action, e.connection ?? null, await compactDetail(e.detail), e.outcome.slice(0, 500), e.durationMs ?? null)
+      .bind(
+        Date.now(),
+        e.actor,
+        e.action,
+        e.connection ?? null,
+        await compactDetail(e.detail),
+        e.outcome.slice(0, 500),
+        e.durationMs ?? null,
+        e.parentId ?? null,
+      )
       .run();
   } catch (err) {
     console.error('audit write failed', e.action, e.connection, (err as Error)?.message);
@@ -395,9 +462,9 @@ export interface AuditStarted {
 export async function auditStartRow(env: Env, e: Omit<AuditEntry, 'outcome' | 'durationMs'>): Promise<AuditStarted> {
   const ts = Date.now();
   const row = await env.DB.prepare(
-    'INSERT INTO audit (ts, actor, action, connection, detail, outcome) VALUES (?, ?, ?, ?, ?, ?) RETURNING id',
+    'INSERT INTO audit (ts, actor, action, connection, detail, outcome, parent_id) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id',
   )
-    .bind(ts, e.actor, e.action, e.connection ?? null, await compactDetail(e.detail), 'started')
+    .bind(ts, e.actor, e.action, e.connection ?? null, await compactDetail(e.detail), 'started', e.parentId ?? null)
     .first<{ id: number }>();
   if (!row) throw new Error('审计日志写入失败');
   return { id: row.id, ts };
@@ -430,10 +497,12 @@ export interface ExecAuditRow {
   connection: string | null;
   detail: string | null;
   exec_output: string | null;
+  parent_id: number | null;
 }
 
+/** 任务里的命令也是 exec 记录（parent_id 指向任务），一样能查看；终端里敲的命令是 shell.cmd，调用方按 action 挡掉 */
 export async function getExecAuditRow(env: Env, id: number): Promise<ExecAuditRow | null> {
-  return env.DB.prepare('SELECT id, ts, action, connection, detail, exec_output FROM audit WHERE id = ? AND parent_id IS NULL')
+  return env.DB.prepare('SELECT id, ts, action, connection, detail, exec_output, parent_id FROM audit WHERE id = ?')
     .bind(id)
     .first<ExecAuditRow>();
 }
@@ -490,14 +559,29 @@ export async function insertShellCommands(
   await env.DB.batch(rows);
 }
 
-/** 列表里每个终端会话最多附带最近这么多条命令，其余用 ?parent= 单独取 */
+/** 列表里每个终端会话、任务最多附带最近这么多条子记录，其余用 ?parent= 单独取 */
 const SESSION_CMDS = 200;
+
+/** 列表里任务的实时统计（任务没结束时结果里还没有汇总，结束后也可能有晚到的步骤） */
+export interface RunListStats {
+  steps: number;
+  failed: number;
+  denied: number;
+  /** 最后一步做完的时间（开始时间加耗时） */
+  last_ts: number | null;
+  /** 还在跑的步骤数 */
+  busy: number;
+}
 
 interface AuditListRow {
   id: number;
   action: string;
+  ts: number;
+  outcome: string | null;
+  duration_ms: number | null;
   commands?: unknown[];
   command_count?: number;
+  run?: RunListStats;
   [k: string]: unknown;
 }
 
@@ -541,7 +625,7 @@ function topFilter(q: AuditQuery): { where: string; binds: unknown[] } {
     const has = (col: string) => `instr(lower(${col}), lower(?)) > 0`;
     where.push(
       `(${has('detail')} OR ${has('actor')} OR ${has('connection')}
-        OR (action = 'shell' AND EXISTS (SELECT 1 FROM audit c WHERE c.parent_id = audit.id AND ${has('c.detail')})))`,
+        OR (action IN ('shell', 'run') AND EXISTS (SELECT 1 FROM audit c WHERE c.parent_id = audit.id AND ${has('c.detail')})))`,
     );
     binds.push(q.q, q.q, q.q, q.q);
   }
@@ -551,13 +635,12 @@ function topFilter(q: AuditQuery): { where: string; binds: unknown[] } {
     binds.push(q.actor, q.actor, q.actor, q.actor);
   }
   if (q.action) {
-    if (q.action.endsWith('.')) {
-      where.push('(action = ? OR instr(action, ?) = 1)');
-      binds.push(q.action.slice(0, -1), q.action);
-    } else {
-      where.push('action = ?');
-      binds.push(q.action);
-    }
+    // 任务里有这种步骤的，任务也算（比如选「命令」时列出跑过命令的任务）
+    const prefix = q.action.endsWith('.');
+    const match = (col: string) => (prefix ? `(${col} = ? OR instr(${col}, ?) = 1)` : `${col} = ?`);
+    const args = prefix ? [q.action.slice(0, -1), q.action] : [q.action];
+    where.push(`(${match('action')} OR (action = 'run' AND EXISTS (SELECT 1 FROM audit c WHERE c.parent_id = audit.id AND ${match('c.action')})))`);
+    binds.push(...args, ...args);
   }
   // 时间范围再换算成 id 边界，外层按 id 倒序扫时只扫这段时间（见 AUDIT_TS_SLACK）。ts 条件照样保留，结果不变
   if (q.from !== undefined) {
@@ -574,7 +657,13 @@ function topFilter(q: AuditQuery): { where: string; binds: unknown[] } {
     );
     binds.push(q.to, q.to + AUDIT_TS_SLACK);
   }
-  if (q.outcome) where.push(OUTCOME_SQL[q.outcome]);
+  if (q.outcome === 'failure') {
+    // 还在进行的任务没有汇总：里面有失败的步骤就算（结束后按写回的汇总算，见 OUTCOME_FAILED）
+    where.push(
+      `(${OUTCOME_SQL.failure} OR (action = 'run' AND outcome = 'started'
+        AND EXISTS (SELECT 1 FROM audit c WHERE c.parent_id = audit.id AND ${OUTCOME_SQL.failure})))`,
+    );
+  } else if (q.outcome) where.push(OUTCOME_SQL[q.outcome]);
   if (q.before !== undefined) {
     where.push('id < ?');
     binds.push(q.before);
@@ -594,6 +683,8 @@ export interface AuditOutcomeCounts {
 }
 
 const OUTCOME_DENIED = "outcome LIKE 'error 403:%'";
+/** 小计里算「被拒绝」的：403，加上没有失败、只有被拒绝步骤的任务（列表上也是同样的颜色） */
+const COUNT_DENIED = `(${OUTCOME_DENIED} OR (action = 'run' AND outcome GLOB 'steps=* failed=0 denied=[1-9]*'))`;
 
 /**
  * 从这一页开头（before + offset）往后数，最多数 AUDIT_COUNT_CAP 条。
@@ -610,8 +701,8 @@ export async function countAudit(
   const r = await env.DB.prepare(
     `SELECT COUNT(*) AS n,
        ${sum(OUTCOME_SQL.success)} AS success,
-       ${sum(`${OUTCOME_SQL.failure} AND NOT ${OUTCOME_DENIED}`)} AS failure,
-       ${sum(OUTCOME_DENIED)} AS denied,
+       ${sum(`${OUTCOME_SQL.failure} AND NOT ${COUNT_DENIED}`)} AS failure,
+       ${sum(COUNT_DENIED)} AS denied,
        ${sum(OUTCOME_SQL.running)} AS running
      FROM (SELECT action, outcome FROM audit WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?)`,
   )
@@ -626,6 +717,122 @@ export async function countAudit(
     running: r?.running ?? 0,
   };
   return { total: offset + n, more: false, outcomes };
+}
+
+// ---------- 任务（见 run.ts） ----------
+
+/** 任务里算一步的子记录：上传完成那条（upload）和它的 upload.prepare 是同一步，不重复算 */
+const RUN_STEP = "action <> 'upload'";
+/** 任务里失败的步骤（不含被拒绝，被拒绝单独数） */
+const RUN_FAILED = `${OUTCOME_FAILED} AND NOT ${OUTCOME_DENIED}`;
+
+/** 挂步骤前读任务记录，步数和最后一步的时间一起读（走 audit_parent 索引） */
+export async function getRunState(env: Env, id: number): Promise<RunState | null> {
+  return env.DB.prepare(
+    `SELECT id, ts, actor, action, connection, outcome,
+       (SELECT MAX(k.ts + COALESCE(k.duration_ms, 0)) FROM audit k WHERE k.parent_id = a.id) AS last_ts,
+       (SELECT COUNT(*) FROM audit k WHERE k.parent_id = a.id AND k.${RUN_STEP}) AS steps,
+       (SELECT COUNT(*) FROM audit k WHERE k.parent_id = a.id AND k.outcome = 'started') AS busy
+     FROM audit a WHERE a.id = ? AND a.parent_id IS NULL`,
+  )
+    .bind(id)
+    .first<RunState>();
+}
+
+/**
+ * 结束任务：按子记录数出步数、失败、被拒绝，连同时长写回任务记录。
+ * 只改还在进行的（outcome = started）；返回这次写下的汇总，已经结束过的返回 null
+ */
+export async function finishRun(env: Env, run: { id: number; ts: number }, reason: RunEndReason, now: number): Promise<RunCounts | null> {
+  const c = await env.DB.prepare(
+    `SELECT
+       COALESCE(SUM(CASE WHEN ${RUN_STEP} THEN 1 ELSE 0 END), 0) AS steps,
+       COALESCE(SUM(CASE WHEN ${RUN_FAILED} THEN 1 ELSE 0 END), 0) AS failed,
+       COALESCE(SUM(CASE WHEN ${OUTCOME_DENIED} THEN 1 ELSE 0 END), 0) AS denied,
+       MAX(ts + COALESCE(duration_ms, 0)) AS last_end
+     FROM audit WHERE parent_id = ?`,
+  )
+    .bind(run.id)
+    .first<RunCounts & { last_end: number | null }>();
+  const counts: RunCounts = { steps: c?.steps ?? 0, failed: c?.failed ?? 0, denied: c?.denied ?? 0 };
+  const r = await env.DB.prepare("UPDATE audit SET outcome = ?, duration_ms = ? WHERE id = ? AND action = 'run' AND outcome = 'started'")
+    .bind(runOutcome(counts, reason), runDuration(run, reason, now, c?.last_end ?? null), run.id)
+    .run();
+  return (r.meta.changes ?? 0) > 0 ? counts : null;
+}
+
+/**
+ * 任务结束以后才出结果的步骤（后台命令、结束时还在跑的命令、晚到的上传分块）：按子记录把汇总重算一遍，
+ * 结束原因（idle / expired）和时长不动。任务还没结束时什么都不改
+ */
+async function refreshRunWhere(env: Env, where: string, bind: number): Promise<void> {
+  try {
+    await env.DB.prepare(
+      `UPDATE audit SET outcome =
+         (SELECT 'steps=' || COALESCE(SUM(CASE WHEN ${RUN_STEP} THEN 1 ELSE 0 END), 0)
+            || ' failed=' || COALESCE(SUM(CASE WHEN ${RUN_FAILED} THEN 1 ELSE 0 END), 0)
+            || ' denied=' || COALESCE(SUM(CASE WHEN ${OUTCOME_DENIED} THEN 1 ELSE 0 END), 0)
+          FROM audit k WHERE k.parent_id = audit.id)
+         || CASE WHEN outcome LIKE '% idle' THEN ' idle' WHEN outcome LIKE '% expired' THEN ' expired' ELSE '' END
+       WHERE ${where} AND action = 'run' AND parent_id IS NULL AND outcome LIKE 'steps=%'`,
+    )
+      .bind(bind)
+      .run();
+  } catch (err) {
+    console.error('run summary refresh failed', bind, (err as Error)?.message);
+  }
+}
+
+/** 按任务 id 重算汇总（见 refreshRunWhere） */
+export function refreshRunSummary(env: Env, runId: number): Promise<void> {
+  return refreshRunWhere(env, 'id = ?', runId);
+}
+
+/** 按步骤 id 重算它所在任务的汇总；这一步不在任务里时什么都不改 */
+export function refreshRunOfStep(env: Env, stepId: number): Promise<void> {
+  return refreshRunWhere(env, 'id = (SELECT parent_id FROM audit WHERE id = ?)', stepId);
+}
+
+/** 只在还停在 started 时补上结果（实例重启后给丢了状态的后台命令收尾用），返回有没有改到 */
+export async function auditFinishStarted(env: Env, id: number, outcome: string, durationMs: number): Promise<boolean> {
+  try {
+    const r = await env.DB.prepare("UPDATE audit SET outcome = ?, duration_ms = ? WHERE id = ? AND outcome = 'started'")
+      .bind(outcome.slice(0, 500), durationMs, id)
+      .run();
+    return (r.meta.changes ?? 0) > 0;
+  } catch (err) {
+    console.error('audit finish failed', id, (err as Error)?.message);
+    return false;
+  }
+}
+
+/**
+ * 过了自动结束时间还没收尾的任务，按到期原因写上汇总。
+ * 范围：这个身份在这台机器上开的（开新任务时），或者某个时间之后开的（定时任务扫最近几天）。返回收尾了几个
+ */
+export async function finishOverdueRuns(
+  env: Env,
+  now: number,
+  scope: { actor: string; connection: string } | { since: number },
+): Promise<number> {
+  const byOwner = 'actor' in scope;
+  const { results } = await env.DB.prepare(
+    `SELECT id, ts, outcome,
+       (SELECT MAX(k.ts + COALESCE(k.duration_ms, 0)) FROM audit k WHERE k.parent_id = a.id) AS last_ts,
+       (SELECT COUNT(*) FROM audit k WHERE k.parent_id = a.id AND k.outcome = 'started') AS busy
+     FROM audit a
+     WHERE a.parent_id IS NULL AND a.action = 'run' AND a.outcome = 'started'
+       AND ${byOwner ? 'a.connection = ? AND a.actor = ?' : 'a.ts >= ?'}
+     LIMIT 200`,
+  )
+    .bind(...(byOwner ? [scope.connection, scope.actor] : [scope.since]))
+    .all<{ id: number; ts: number; outcome: string | null; last_ts: number | null; busy: number }>();
+  let n = 0;
+  for (const r of results) {
+    if (!runOverdue(r, now)) continue;
+    if (await finishRun(env, r, runDeadline(r).reason, now)) n++;
+  }
+  return n;
 }
 
 /** 每次清理最多删这么多条。删一条要写 3-4 行（含索引），免费版每天只能写 10 万行，积压的分几天删完 */
@@ -736,31 +943,64 @@ export async function listAudit(env: Env, q: AuditQuery): Promise<unknown[]> {
     q.offset ?? 0,
   );
   const rows = (await stmt.all<AuditListRow>()).results;
-  const shells = new Map<number, AuditListRow>();
+  const parents = new Map<number, AuditListRow>();
   for (const r of rows) {
-    if (r.action !== 'shell') continue;
+    if (r.action !== 'shell' && r.action !== 'run') continue;
     r.commands = [];
     r.command_count = 0;
-    shells.set(r.id, r);
+    if (r.action === 'run') r.run = { steps: 0, failed: 0, denied: 0, last_ts: null, busy: 0 };
+    parents.set(r.id, r);
   }
-  const ids = [...shells.keys()];
+  const ids = [...parents.keys()];
   for (let i = 0; i < ids.length; i += 90) {
     const chunk = ids.slice(i, i + 90);
     const res = await env.DB.prepare(
-      `SELECT id, ts, parent_id, detail, outcome, cnt FROM (
-         SELECT id, ts, parent_id, detail, outcome,
-                ROW_NUMBER() OVER (PARTITION BY parent_id ORDER BY id DESC) AS rn,
-                COUNT(*) OVER (PARTITION BY parent_id) AS cnt
+      `SELECT * FROM (
+         SELECT id, ts, parent_id, action, detail, outcome, duration_ms, exec_output,
+                ROW_NUMBER() OVER w AS rn,
+                COUNT(*) OVER w AS cnt,
+                SUM(CASE WHEN ${RUN_STEP} THEN 1 ELSE 0 END) OVER w AS steps,
+                SUM(CASE WHEN ${RUN_FAILED} THEN 1 ELSE 0 END) OVER w AS failed,
+                SUM(CASE WHEN ${OUTCOME_DENIED} THEN 1 ELSE 0 END) OVER w AS denied,
+                MAX(ts + COALESCE(duration_ms, 0)) OVER w AS last_ts,
+                SUM(CASE WHEN outcome = 'started' THEN 1 ELSE 0 END) OVER w AS busy
          FROM audit WHERE parent_id IN (${chunk.map(() => '?').join(',')})
+         WINDOW w AS (PARTITION BY parent_id ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
        ) WHERE rn <= ? ORDER BY id`,
     )
       .bind(...chunk, SESSION_CMDS)
-      .all<{ id: number; ts: number; parent_id: number; detail: string | null; outcome: string; cnt: number }>();
+      .all<
+        {
+          id: number;
+          ts: number;
+          parent_id: number;
+          action: string;
+          detail: string | null;
+          outcome: string;
+          duration_ms: number | null;
+          exec_output: string | null;
+          cnt: number;
+        } & RunListStats
+      >();
     for (const c of res.results) {
-      const p = shells.get(c.parent_id);
+      const p = parents.get(c.parent_id);
       if (!p) continue;
-      p.commands!.push({ id: c.id, ts: c.ts, detail: c.detail, outcome: c.outcome });
       p.command_count = c.cnt;
+      if (p.action === 'shell') {
+        p.commands!.push({ id: c.id, ts: c.ts, detail: c.detail, outcome: c.outcome });
+        continue;
+      }
+      // 任务的步骤是完整的记录：带上动作、时长和输出标记，展开时直接画
+      p.commands!.push({
+        id: c.id,
+        ts: c.ts,
+        action: c.action,
+        detail: c.detail,
+        outcome: c.outcome,
+        duration_ms: c.duration_ms,
+        exec_output: c.exec_output,
+      });
+      p.run = { steps: c.steps, failed: c.failed, denied: c.denied, last_ts: c.last_ts, busy: c.busy };
     }
   }
   return rows;
@@ -996,12 +1236,19 @@ export async function revokeToken(env: Env, id: string): Promise<TokenRow | null
 }
 
 /** 鉴权时要的列：id、名字、范围三列、有效期和次数 */
-export type ActiveTokenRow = { id: string; name: string; expires_at: number | null; max_uses: number | null; use_count: number } & ScopeColumns;
+export type ActiveTokenRow = {
+  id: string;
+  name: string;
+  created_at: number;
+  expires_at: number | null;
+  max_uses: number | null;
+  use_count: number;
+} & ScopeColumns;
 
 /** 按哈希找未吊销的 token（过期与否由调用方判断，好给出不同的报错） */
 export async function findActiveToken(env: Env, hash: string): Promise<ActiveTokenRow | null> {
   return env.DB.prepare(
-    `SELECT id, name, connections, command_whitelist, command_blacklist, expires_at, max_uses, use_count
+    `SELECT id, name, created_at, connections, command_whitelist, command_blacklist, expires_at, max_uses, use_count
      FROM api_tokens WHERE token_hash = ? AND revoked_at IS NULL`,
   )
     .bind(hash)
@@ -1083,6 +1330,7 @@ export async function getOverviewData(env: Env, w: RangeWindow, now: number): Pr
     action: String(r.action ?? ''),
     connection: r.connection ?? null,
     outcome: String(r.outcome ?? '').slice(0, 200),
+    parent_id: r.parent_id === null || r.parent_id === undefined ? null : Number(r.parent_id),
   }));
   return {
     machines: { total: Number(mRow.total) || 0 },

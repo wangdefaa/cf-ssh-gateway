@@ -99,6 +99,7 @@ const en: Record<string, string> = {
   '指定的机器已不存在，请刷新后重试': 'Specified machine no longer exists. Refresh and try again.',
   'token id 非法': 'Invalid token ID',
   'token 名不能修改': 'Token name cannot be modified',
+  'token 名不能包含 /': 'Token name cannot contain /',
   '至少要提供 connections、commandWhitelist、commandBlacklist、expiresAt、maxUses 之一':
     'At least one of connections, commandWhitelist, commandBlacklist, expiresAt, or maxUses must be provided',
   'token 不存在: {0}': 'Token not found: {0}',
@@ -107,6 +108,8 @@ const en: Record<string, string> = {
   '保存前测试 {0}（经 {1}）': 'Test before saving {0} (via {1})',
   '保存前测试 {0}（经网络 {1}）': 'Test before saving {0} (via network {1})',
   '保存前测试 {0}': 'Test before saving {0}',
+  测试连接并读取系统信息: 'Test connection and read system info',
+  保存后读取系统信息: 'Read system info after saving',
   'trust 必须是 {host, port, fingerprint, keyType?}': 'trust must be {host, port, fingerprint, keyType?}',
   'trust.fingerprint 必须是完整的 SHA256:... 指纹': 'trust.fingerprint must be a full SHA256:... fingerprint',
   'trust.keyType 不支持': 'Unsupported trust.keyType',
@@ -119,8 +122,8 @@ const en: Record<string, string> = {
     'Re-enter or clear the saved sudo password when changing host, port, username, network, or jump hosts',
   '修改 host、port、username、网络或跳板时，已保存的 su 密码要重新填写或清除':
     'Re-enter or clear the saved su password when changing host, port, username, network, or jump hosts',
-  '网络 {0} 没有配置：wrangler.jsonc 的 vpc_networks 里没有这个绑定':
-    'Network {0} is not configured: there is no such binding under vpc_networks in wrangler.jsonc',
+  '网络 {0} 没有配置：当前 Worker 没有这个 VPC 绑定':
+    'Network {0} is not configured: this Worker does not have that VPC binding',
   '已有同名机器: {0}': 'Machine already exists: {0}',
   这台机器在你编辑期间被修改或删除了: 'This machine was modified or deleted while you were editing it',
   跳板不能是这台机器自己: 'A machine cannot use itself as a jump host',
@@ -290,6 +293,14 @@ const en: Record<string, string> = {
   '续传偏移 {0} 超过文件大小 {1}': 'Resume offset {0} exceeds file size {1}',
   '文件 {0} 字节，超过上限 {1}，请用 CLI 下载': 'File is {0} bytes, exceeding the {1}-byte limit. Download it using the CLI.',
   '远端文件已存在: {0}（需要 overwrite=true）': 'Remote file already exists: {0} (requires overwrite=true)',
+  'job 必须是开后台命令时返回的 id': 'job must be the id returned when the background command was started',
+  '后台命令不存在或已过期，或者不是这个身份开的': 'Background command not found or expired, or it was started by another identity',
+  '这台机器上已经有 {0} 条后台命令在跑，等它们结束或停掉一条再开':
+    '{0} background commands are already running on this machine. Wait for one to finish or stop one first.',
+  '远端文件不存在了: {0}（expectSha256 要求覆盖已有的文件）': 'Remote file no longer exists: {0} (expectSha256 only overwrites an existing file)',
+  '远端文件 {0} 字节，超过核对版本的上限 {1}，不能用 expectSha256':
+    'Remote file is {0} bytes, over the {1}-byte limit for version checks. expectSha256 cannot be used.',
+  '远端文件已经被改过（现在的 sha256 是 {0}），请重新读取后再改': 'Remote file has changed (its sha256 is now {0}). Read it again before editing.',
   '{0}:{1} 不在这条路线上': '{0}:{1} is not on this route',
   超时: 'timed out',
   无输出: 'no output',
@@ -326,6 +337,18 @@ const en: Record<string, string> = {
   // ---------- 设置与审计清理（src/settings.ts） ----------
   '未知的设置项: {0}': 'Unknown setting: {0}',
   没有要修改的设置: 'No settings to update',
+  'actorAliases 必须是数组': 'actorAliases must be an array',
+  'actorAliases 的每一项要有 identity 和 name': 'Each actorAliases entry needs identity and name',
+  '身份别名最多 {0} 条': 'At most {0} identity aliases',
+  '身份须为邮箱或以 .access 结尾的 Access 服务令牌 ID（最长 {0} 字符）':
+    'Identity must be an email or an Access service token ID ending in .access (up to {0} characters)',
+  '显示名须为 1–{0} 个字符，不能包含括号、斜杠或不可见字符':
+    'Display name must be 1–{0} characters with no parentheses, slashes, or invisible characters',
+  '身份重复: {0}': 'Duplicate identity: {0}',
+  '身份别名：变更 {0} 条': 'Identity aliases: {0} changed',
+  '身份别名：新增 {0} → {1}': 'Identity alias: added {0} → {1}',
+  '身份别名：删除 {0}（原：{1}）': 'Identity alias: removed {0} (was {1})',
+  '身份别名：{0}：{1} → {2}': 'Identity alias: {0}: {1} → {2}',
   'auditRetentionDays 必须是 1-{0} 的整数，或 null（永久保留）':
     'auditRetentionDays must be an integer from 1 to {0}, or null (keep forever)',
   永久保留: 'forever',
@@ -371,6 +394,15 @@ const en: Record<string, string> = {
   'after 只能和 parent 一起用': 'after can only be used with parent',
   'format 只能是 csv 或 jsonl': 'format must be csv or jsonl',
   '审计日志写入失败，已拒绝导出': 'Failed to write audit log; export rejected',
+  '审计日志写入失败，已拒绝开任务': 'Failed to write audit log; task not started',
+  '任务不存在，或者不是这个身份开的': 'Task not found, or it was started by another identity',
+  任务的结果写不进去: 'Failed to save the task result',
+  '没有这个任务: {0}': 'Task not found: {0}',
+  '任务是在 {0} 上开的，不能用在 {1} 上': 'The task was started on {0} and cannot be used on {1}',
+  '任务已经结束，请重新开一个': 'The task has ended. Start a new one.',
+  '任务空闲超过 {0} 分钟，已经结束，请重新开一个': 'The task was idle for more than {0} minutes and has ended. Start a new one.',
+  '任务超过 {0} 小时，已经结束，请重新开一个': 'The task ran for more than {0} hours and has ended. Start a new one.',
+  '一个任务最多 {0} 步，请重新开一个': 'A task can have at most {0} steps. Start a new one.',
   'status 只能是 done、truncated、cancelled 或 failed': 'status must be done, truncated, cancelled, or failed',
   'error: 导出中断（已导出 {0} 行）': 'error: export interrupted ({0} rows exported)',
   '导出记录不存在或已经结束: {0}': 'Export record not found or already finished: {0}',
@@ -492,6 +524,52 @@ const en: Record<string, string> = {
   '修改 VPC 网络绑定为 {0}（没读到现有绑定）': 'Update VPC network bindings to {0} (could not read the current bindings)',
   '绑定已经改好，但结果没记进设置。刷新页面后把现在的列表再保存一次':
     'The bindings were updated, but the result could not be saved to settings. Refresh the page and save the current list again.',
+
+  // 主机 CA、用户证书
+  'hosts 必须是主机名通配的数组': 'hosts must be an array of host name patterns',
+  'hosts 最多 32 条': 'hosts can have at most 32 entries',
+  'hosts 里的 {0} 不对：只能有字母、数字、. _ : - 和通配符 * ?':
+    'Invalid entry {0} in hosts: only letters, digits, . _ : - and the wildcards * ? are allowed',
+  名称: 'Name',
+  'hosts 必须写这把 CA 负责哪些主机（如 *.example.com、10.0.0.*，全部写 *）':
+    'hosts must list which hosts this CA vouches for (e.g. *.example.com, 10.0.0.*; use * for all)',
+  '{0} {1} {2} 负责 {3}': '{0} {1} {2} for {3}',
+  'id 非法': 'Invalid id',
+  '主机 CA 不存在: {0}': 'Host CA not found: {0}',
+  '签发短期证书要用密钥库的密钥，先选一把密钥': 'Short-lived certificates are signed with a key from the key vault; choose a key first',
+  '同名的主机 CA、或者同一把 CA 公钥已经登记过了': 'A host CA with this name, or this CA public key, is already registered',
+  '{0}（用密钥库密钥 {1} 签发短期证书登录）': '{0} (signs short-lived certificates with vault key {1})',
+  'keyCert 必须是布尔值': 'keyCert must be a boolean',
+  'keyCert 只能和密钥库的密钥（keyId）一起用': 'keyCert can only be used with a key vault key (keyId)',
+  '用密钥库的密钥签发登录证书失败: {0}': 'Could not sign a login certificate with the vault key: {0}',
+  '跳板 {0}（{1}） 出示的主机证书无法解析: {2}': 'Jump host {0} ({1}) presented a host certificate that cannot be parsed: {2}',
+  '主机 {0} 出示的主机证书无法解析: {1}': 'Host {0} presented a host certificate that cannot be parsed: {1}',
+  '跳板 {0}（{1}） 的主机证书没通过校验（{2}），公钥也没有登记。收到的 {3} 公钥指纹: {4}，确认无误后可以执行 trust-host 登记':
+    'The host certificate of jump host {0} ({1}) failed verification ({2}), and its public key is not registered. Received {3} key fingerprint: {4}. If it is correct, register it with trust-host',
+  '主机 {0} 的主机证书没通过校验（{1}），公钥也没有登记。收到的 {2} 公钥指纹: {3}，确认无误后可以执行 trust-host 登记':
+    'The host certificate of {0} failed verification ({1}), and its public key is not registered. Received {2} key fingerprint: {3}. If it is correct, register it with trust-host',
+  '证书格式不对（数据不完整）': 'Malformed certificate (truncated)',
+  '证书格式不对（文字不是 UTF-8）': 'Malformed certificate (text is not UTF-8)',
+  '不认识的证书类型: {0}': 'Unknown certificate type: {0}',
+  '证书格式不对（结尾有多余的数据）': 'Malformed certificate (trailing data)',
+  'ECDSA 签名格式不对': 'Malformed ECDSA signature',
+  格式不对: 'malformed',
+  '密钥无法解析: {0}': 'Cannot parse the key: {0}',
+  '出示的是用户证书，不是主机证书': 'it is a user certificate, not a host certificate',
+  '签发证书的 CA（{0}）没有登记': 'the signing CA ({0}) is not registered',
+  '主机 CA {0} 不负责 {1}': 'host CA {0} does not cover {1}',
+  证书的签名不对: 'the certificate signature is invalid',
+  '证书没有写主机名（principals 为空）': 'the certificate lists no host names (empty principals)',
+  '证书写的主机名（{0}）里没有 {1}': 'the certificate host names ({0}) do not include {1}',
+  '证书还没生效（{0} 起）': 'the certificate is not valid yet (valid from {0})',
+  '证书已经过期（{0}）': 'the certificate expired ({0})',
+  '证书带了不认识的关键选项: {0}': 'the certificate has unknown critical options: {0}',
+  '公钥格式不对，应该是「类型 base64 注释」一行': 'Malformed public key: expected one line of "type base64 comment"',
+  '不支持的 CA 公钥类型: {0}': 'Unsupported CA key type: {0}',
+  '公钥的 base64 不对': 'Invalid base64 in the public key',
+  公钥的类型和内容对不上: 'The public key type does not match its content',
+  '这种密钥不能当用户 CA: {0}': 'This key type cannot be a user CA: {0}',
+  '只签 ssh-ed25519 的用户公钥': 'Only ssh-ed25519 user keys are signed',
 };
 
 export default en;

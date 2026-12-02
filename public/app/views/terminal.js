@@ -875,14 +875,14 @@ class TerminalManager {
     if (s.rec === 'on') {
       el.className = 'badge badge-danger term-rec';
       el.textContent = t('录像中');
-      el.dataset.tip = t('这个终端的输出正在录像（不录输入），管理员能在审计页回放');
+      el.dataset.tip = t('正在录制终端输出（不录按键），管理员可在审计页回放');
     } else {
       el.className = 'badge badge-warning term-rec';
       el.textContent = t('录像已停止');
       el.dataset.tip =
         s.recReason === 'truncated'
-          ? t('录像超过上限，后面的不再录，终端照常能用')
-          : t('录像没存上，后面的不再录，终端照常能用');
+          ? t('录像已达上限，后续不再录制，终端不受影响')
+          : t('录像写入失败，后续不再录制，终端不受影响');
     }
   }
 

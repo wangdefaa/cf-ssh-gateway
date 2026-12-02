@@ -1615,7 +1615,8 @@ export function renderEmpty(title, _desc = null, actionNode = null, icon = null)
  *   });
  *   reload();                                 // 返回 Promise，画完（或报错）后结束
  *   reload({ mark: false });                  // 翻页、换筛选条件这类「换了一批数据」的重新加载：不标变化的行
- * 新旧两批行一行都对不上时（整批换掉了）也不标。
+ *   reload({ enter: true });                  // 换了一批要像第一次那样进场的数据（总览换时间范围）：画上去后重播进场，不标变化的行
+ * 新旧两批行一行都对不上时（整批换掉了）也不标。enter 只在这一次加载真的画上去时才播（被后一次顶掉的不播）。
  * 其他选项：loadingText（「加载中」的文字，传 false 不显示）、card（加载和报错放在 .card 里）、
  * error(err, retry)（自己画报错）、onError: 'keep'（刷新失败时保留旧内容）、
  * reserve（第一次加载时先占住高度，弹窗里用，内容出来时高度平滑撑开）。
@@ -1648,6 +1649,7 @@ export function loadInto(
   return async function reload(opts) {
     // 直接当事件回调用时 opts 是事件对象，照常标
     const mark = !(opts && opts.mark === false);
+    const enter = Boolean(opts && opts.enter === true);
     const my = ++seq;
     const first = !filled;
     settle();
@@ -1709,6 +1711,11 @@ export function loadInto(
     if (first) {
       // 切换语言时的重画（.is-quiet）不播进场
       if (!wrap.closest('.is-quiet')) playOnce(wrap, 'rows-in');
+      return;
+    }
+    // 用户点出来的换批（不是切换语言的重画），.is-quiet 会留到下次换页，这里不看它
+    if (enter) {
+      playOnce(wrap, 'rows-in');
       return;
     }
     if (!mark) return;

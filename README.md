@@ -17,9 +17,9 @@
 
 ![机器列表](docs/images/machines.jpg)
 
-一个网页管机器、密钥库、主机指纹、令牌和审计日志，自带总览面板、多标签浏览器终端，支持最多 3 级跳板机和 `sudo` / `su` 提权，没有公网地址的机器可以经 Cloudflare Tunnel（Workers VPC）连，开了 Access 后能直接在设置页配网络。给 AI 侧提供 `cfssh` 命令行（打包成 Agent Skill）、MCP 和 HTTP 接口，每个令牌都能单独限定机器范围、命令正则黑白名单、有效期和使用次数。审计日志能按关键字、身份、时间等筛选，导出 CSV 或 JSON Lines；需要的话还能把每条命令的输出加密留存下来，事后查看。管理网页有中文和英文两种界面。
+网页端统一管理机器、密钥库、主机指纹与主机 CA、API 令牌和审计日志，自带总览面板和多标签浏览器终端，支持中英双语。连接支持密码、私钥或密钥库签发的短期 OpenSSH 证书，支持最多 3 级跳板机与 `sudo` / `su` 提权；没有公网地址的内网机器可经 Cloudflare Tunnel（Workers VPC）接入，配合 Cloudflare Access 还能在设置页直接维护网络绑定。
 
-所有凭据加密存在你自己的 Cloudflare D1 里，未登记指纹的主机一律拒连；命令执行前先写审计，写不进就拒绝，口令和 token 自动打码。
+AI 侧提供 `cfssh` 命令行（打包为 Agent Skill）、MCP 和 HTTP 接口，支持多步任务分组与长耗时后台命令。每个令牌可单独限定机器范围、命令正则黑白名单、有效期和使用次数。所有凭据加密存在你自己的 Cloudflare D1 中，未登记指纹且无主机 CA 证书担保的主机一律拒连；执行前先写审计，写不进就拒绝，口令和 token 自动打码；配了 R2 桶后还可选开审计归档、命令输出留存和终端录像回放。
 
 | 终端 | 令牌 | 审计 |
 |---|---|---|
@@ -29,22 +29,22 @@
 
 ### 1. 部署
 
-点上面的 Deploy 按钮，按提示填两个 Secret：
+点上面的 Deploy 按钮，按提示填入两个 Secret：
 
 ```bash
-openssl rand -base64 32                  # MASTER_KEY，务必另存备份，丢了凭据解不开
+openssl rand -base64 32                  # MASTER_KEY，务必备份，丢了凭据解不开
 openssl rand -base64 32 | tr -d '=+/'    # ADMIN_TOKEN，登录管理网页用
 ```
 
-Workers 免费版够个人用。手动部署和免费额度看 [docs/deploy.md](docs/deploy.md)。
+Workers 免费版够个人使用。手动部署和额度说明见 [docs/deploy.md](docs/deploy.md)。
 
 ### 2. 加机器
 
-打开 `https://cf-ssh-gateway.<你的子域>.workers.dev/`，用 `ADMIN_TOKEN` 登录。新建机器，核对主机指纹后登记。
+打开 `https://cf-ssh-gateway.<你的子域>.workers.dev/`，用 `ADMIN_TOKEN` 登录。添加机器，核对主机指纹后登记。
 
 ### 3. 接 AI
 
-在「令牌」页给每个客户端单签一个令牌，按下面任选一种方式接入（详细用法和 `client.json` 见 [docs/clients.md](docs/clients.md)）。
+在「令牌」页按客户端分别签发令牌，选一种方式接入（详细用法和 `client.json` 见 [docs/clients.md](docs/clients.md)）。
 
 **Skill + `cfssh`（推荐）**
 
@@ -66,7 +66,7 @@ claude mcp add --transport http cf-ssh https://cf-ssh-gateway.<你的子域>.wor
   --header "Authorization: Bearer <令牌>"
 ```
 
-想给管理网页再加一层登录保护，看 [docs/access.md](docs/access.md)。
+想在网关前面套一层 Cloudflare Access 登录保护，看 [docs/access.md](docs/access.md)。
 
 ## 架构
 
@@ -75,12 +75,12 @@ claude mcp add --transport http cf-ssh https://cf-ssh-gateway.<你的子域>.wor
                                   │
                                   ▼
                         Durable Object（按机器隔离，缓存 SSH 连接）
-                                  │ TCP
+                                  │ TCP / Workers VPC
                                   ▼
                               目标服务器
 
-D1：机器与凭据（AES-256-GCM）、密钥库、令牌哈希、主机指纹、审计
-R2（可选）：审计归档、留存的命令输出和终端录像（加密）
+D1：机器与凭据（AES-256-GCM）、密钥库、令牌哈希、主机指纹与 CA、审计
+R2（可选）：审计归档、加密的命令输出与终端录像
 ```
 
 ## 文档

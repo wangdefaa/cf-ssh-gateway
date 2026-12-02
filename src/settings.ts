@@ -1,4 +1,5 @@
 import type { Env } from './env';
+import { type ActorAlias, parseActorAliases, validateActorAliases } from './aliases';
 import type { ArchiveResult } from './archive';
 import { AUDIT_PRUNE_MAX, audit, getSettingRows, getSettingValue, pruneAudit, putPruneResult, putSetting } from './db';
 import {
@@ -24,6 +25,8 @@ const K_ARCHIVE = 'audit.archive';
 const K_OUTPUT_RETENTION = 'execOutput.retentionDays';
 const K_OUTPUT_LAST_PRUNE = 'execOutput.lastPrune';
 const K_RECORDING_LAST_PRUNE = RECORDING_LAST_PRUNE_SETTING;
+/** 用户名映射：JSON 数组，见 aliases.ts */
+const K_ACTOR_ALIASES = 'actor.aliases';
 
 export interface LastPrune {
   at: number;
@@ -88,6 +91,8 @@ export interface Settings {
   /** 单个终端会话最多存多少字节（压缩后） */
   recordingMaxBytes: number;
   recordingLastPrune: RecordingLastPrune | null;
+  /** 用户名映射：Access 身份在网页上显示成什么名字（只影响显示） */
+  actorAliases: ActorAlias[];
   updatedAt: number | null;
   updatedBy: string | null;
 }
@@ -139,6 +144,7 @@ export async function getSettings(env: Env): Promise<Settings> {
     recordingEnabled: archiveBucket && recording,
     recordingMaxBytes: RECORDING_MAX_BYTES,
     recordingLastPrune: parseJson<RecordingLastPrune>(rows.get(K_RECORDING_LAST_PRUNE)?.value),
+    actorAliases: parseActorAliases(rows.get(K_ACTOR_ALIASES)?.value),
     updatedAt: r?.updated_at ?? null,
     updatedBy: r?.updated_by ?? null,
   };
@@ -151,9 +157,11 @@ export interface SettingsPatch {
   execOutput?: boolean;
   execOutputRetentionDays?: number;
   recording?: boolean;
+  /** 整份替换 */
+  actorAliases?: ActorAlias[];
 }
 
-const PATCH_KEYS = ['auditRetentionDays', 'auditArchive', 'execOutput', 'execOutputRetentionDays', 'recording'];
+const PATCH_KEYS = ['auditRetentionDays', 'auditArchive', 'execOutput', 'execOutputRetentionDays', 'recording', 'actorAliases'];
 
 /** 校验 PATCH /v1/admin/settings 的请求体，返回要改的字段；出错返回错误信息 */
 export function validateSettingsPatch(b: Record<string, unknown>): SettingsPatch | string {
@@ -179,6 +187,11 @@ export function validateSettingsPatch(b: Record<string, unknown>): SettingsPatch
     }
     patch.execOutputRetentionDays = v;
   }
+  if ('actorAliases' in b) {
+    const list = validateActorAliases(b.actorAliases);
+    if (typeof list === 'string') return list;
+    patch.actorAliases = list;
+  }
   if (!Object.keys(patch).length) return '没有要修改的设置';
   return patch;
 }
@@ -201,6 +214,15 @@ export async function setExecOutputRetention(env: Env, days: number, by: string)
 
 export async function setRecording(env: Env, on: boolean, by: string): Promise<void> {
   await putSetting(env, RECORDING_SETTING, on ? '1' : '0', by);
+}
+
+export async function setActorAliases(env: Env, list: ActorAlias[], by: string): Promise<void> {
+  await putSetting(env, K_ACTOR_ALIASES, JSON.stringify(list), by);
+}
+
+/** 只读用户名映射这一项（whoami 用，不必把全部设置读一遍） */
+export async function getActorAliases(env: Env): Promise<ActorAlias[]> {
+  return parseActorAliases(await getSettingValue(env, K_ACTOR_ALIASES));
 }
 
 export function switchLabel(on: boolean): string {

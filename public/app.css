@@ -16,6 +16,10 @@
   --ok: #5d6e44;
   --warn: #8a5d12;
   --err: #a63d32;
+  /* 命令输出里的终端颜色（红、绿、黄用上面三个），和 term-theme.js 的终端配色一致 */
+  --ansi-blue: #3b5f8a;
+  --ansi-magenta: #86486f;
+  --ansi-cyan: #2f6b6e;
   --pri-bg: #141413;
   --pri-fg: #faf9f5;
   --veil: rgba(20, 20, 19, 0.32);
@@ -78,6 +82,9 @@
     --ok: #a3b57f;
     --warn: #d8a657;
     --err: #e5857a;
+    --ansi-blue: #8fb1d9;
+    --ansi-magenta: #c99bc0;
+    --ansi-cyan: #86bfbf;
     --pri-bg: #eceae2;
     --pri-fg: #1f1e1d;
     --veil: rgba(0, 0, 0, 0.5);
@@ -102,6 +109,9 @@
   --ok: #a3b57f;
   --warn: #d8a657;
   --err: #e5857a;
+  --ansi-blue: #8fb1d9;
+  --ansi-magenta: #c99bc0;
+  --ansi-cyan: #86bfbf;
   --pri-bg: #eceae2;
   --pri-fg: #1f1e1d;
   --veil: rgba(0, 0, 0, 0.5);
@@ -1869,9 +1879,11 @@ a.tag:hover {
   background: transparent;
 }
 
-/* 展开收起：高度从 0 过渡到内容高度。收起时透明度先走，内容不会被裁到一半还亮着；展开时透明度稍后跟上 */
+/* 展开收起：高度从 0 过渡到内容高度。收起时透明度先走，内容不会被裁到一半还亮着；展开时透明度稍后跟上。
+   列宽封顶在容器宽度：展开完内容不再裁剪，里面不换行的长代码块不能把整块撑出容器 */
 .collapse {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: 0fr;
   opacity: 0;
   transition:
@@ -2625,6 +2637,44 @@ a.tag:hover {
   color: var(--acc);
 }
 
+/* 指纹页下面的主机 CA */
+.ca-card {
+  margin-top: 28px;
+}
+
+/* 名字前的系统图标（Simple Icons 的单色图形），悬停看系统和架构 */
+.os-mark {
+  display: inline-flex;
+  vertical-align: -2px;
+  margin-right: 7px;
+  color: var(--mut);
+}
+
+.machine-name-link:hover .os-mark {
+  color: inherit;
+}
+
+/* 详情页的「系统」一行：图标、名字、刷新按钮。
+   用块级 flex：行内 flex 会拿开头图标的底边对齐文字基线，把这一行撑高 */
+.sysinfo-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sysinfo-line .os-icon {
+  color: var(--ink2);
+  flex: none;
+}
+
+/* 按钮比文字行高，上下收进去，这一行和别的行一样高 */
+.sysinfo-line .btn-icon {
+  width: 26px;
+  height: 26px;
+  margin-block: -4px;
+}
+
 .key-meta,
 .key-comment {
   color: var(--mut);
@@ -2801,12 +2851,18 @@ a.tag:hover {
 .modal-backdrop {
   position: fixed;
   inset: 0;
+  /* html 给滚动条留了位置（scrollbar-gutter: stable），inset: 0 盖不到那一条；100vw 连它一起盖住，弹窗左右对称 */
+  right: auto;
+  width: 100vw;
   z-index: 800;
   background: var(--veil);
   display: grid;
   place-items: center;
   padding: 24px 16px;
-  overflow-y: auto;
+  /* 对话框都有最大高度，内容在对话框里滚，遮罩自己不滚。
+     不能用 auto：进场时对话框带着位移，到了最大高度的会短暂超出遮罩，
+     遮罩冒出滚动条把对话框挤窄，位移播完滚动条消失，对话框又向右撑开 */
+  overflow: hidden;
   transition: opacity var(--t2) var(--ease-out);
 }
 
@@ -4396,6 +4452,53 @@ html[data-vt="logout"] .sidebar-brand .logo {
   color: var(--mut);
 }
 
+/* 审计身份：名字后面跟一个浅色小标签写经哪个 Access 身份进来，悬停看完整的 */
+.actor {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.actor-via {
+  flex: none;
+  max-width: 14em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 500 10.5px/1 var(--mono);
+  letter-spacing: 0.02em;
+  padding: 2px 5px;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  color: var(--mut);
+  cursor: default;
+}
+
+.actor-via:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
+
+/* 设置页配了用户名映射的身份：显示起的名字，底下一条虚线，悬停看原来的身份 */
+.actor-alias {
+  text-decoration: underline dotted var(--mut);
+  text-underline-offset: 3px;
+  cursor: help;
+}
+
+.actor-alias:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
+
+/* 设置页的用户名映射：邮箱长，窄屏能断行 */
+.alias-table .alias-identity,
+.alias-table .alias-name {
+  overflow-wrap: anywhere;
+}
+
 .aud-gone {
   color: var(--mut);
   font-size: 12px;
@@ -4444,7 +4547,7 @@ html[data-vt="logout"] .sidebar-brand .logo {
 .aud-what {
   grid-area: what;
   font: 12.5px/1.6 var(--mono);
-  color: var(--ink2);
+  color: var(--mut);
 }
 
 .aud-link {
@@ -4462,7 +4565,7 @@ html[data-vt="logout"] .sidebar-brand .logo {
 
 /* 展开的详情：和标题左边对齐 */
 .aud-body {
-  margin: 2px 10px 12px 107px;
+  margin: 2px 10px 12px;
   padding: 12px 14px 14px;
   border: 1px solid var(--rule2);
   background: var(--sf);
@@ -4536,12 +4639,15 @@ html[data-vt="logout"] .sidebar-brand .logo {
   border: 1px solid var(--rule);
   background: var(--pg);
   font: 12.5px/1.7 var(--mono);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  white-space: pre;
+  overflow-x: auto;
 }
 
+/* 报错是一句话，照常换行 */
 .aud-code.is-err {
   color: var(--err);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .aud-cmds {
@@ -4555,6 +4661,311 @@ html[data-vt="logout"] .sidebar-brand .logo {
 
 .aud-cmds .kid {
   padding: 1px 0;
+}
+
+/*
+ * 任务的每一步：色块和上面一行（时间、动作、结果），下面是命令和输出的代码块、报错。
+ * 各步的色块用一条竖线连起来（::before），色块盖在线上
+ */
+.aud-steps {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.aud-step {
+  --step-pad: 6px;
+  position: relative;
+  display: grid;
+  grid-template-columns: 9px minmax(0, 1fr);
+  grid-template-areas:
+    'mark head'
+    '. body';
+  column-gap: 10px;
+  padding: var(--step-pad) 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.aud-step::before {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--rule);
+}
+
+.aud-step:first-child::before {
+  top: calc(var(--step-pad) + 0.8em);
+}
+
+.aud-step:last-child::before {
+  bottom: auto;
+  height: calc(var(--step-pad) + 0.8em);
+}
+
+.aud-step:only-child::before {
+  content: none;
+}
+
+.aud-step .aud-mark {
+  position: relative;
+  margin-top: calc((1.6em - 9px) / 2);
+}
+
+.aud-step-head {
+  grid-area: head;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+  min-width: 0;
+  font-family: var(--sans);
+}
+
+.aud-step-time {
+  color: var(--mut);
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.aud-step-kind {
+  color: var(--ink2);
+}
+
+.aud-step-res {
+  margin-left: auto;
+  color: var(--mut);
+}
+
+.aud-step-res.is-ok {
+  color: var(--ok);
+}
+
+.aud-step-res.is-warn {
+  color: var(--warn);
+}
+
+.aud-step-res.is-err {
+  color: var(--err);
+}
+
+.aud-step-body {
+  grid-area: body;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  margin: 3px 0 2px;
+}
+
+.aud-step-body:empty {
+  display: none;
+}
+
+/* 被拒绝、出错的原因：颜色跟结果一致 */
+.aud-step-err {
+  padding-left: 8px;
+  border-left: 2px solid currentColor;
+  font: 12px/1.55 var(--sans);
+  color: var(--err);
+  overflow-wrap: anywhere;
+}
+
+.aud-step-err.is-warn {
+  color: var(--warn);
+}
+
+.aud-step-note {
+  font: 12px/1.55 var(--sans);
+  color: var(--mut);
+  overflow-wrap: anywhere;
+}
+
+/*
+ * 一步的代码块：$ 命令，下面接着输出。不换行，宽了横向滚动、高了纵向滚动；
+ * 里面一层按最长的一行撑开，stderr 的分隔线跟着滚到头
+ */
+.aud-term {
+  position: relative;
+  border: 1px solid var(--rule);
+  background: var(--pg);
+}
+
+.aud-term-scroll {
+  max-height: calc(16 * 1.6em + 14px);
+  overflow: auto;
+  font: 12px/1.6 var(--mono);
+}
+
+.aud-term-inner {
+  width: max-content;
+  min-width: 100%;
+  padding: 6px 10px;
+  box-sizing: border-box;
+}
+
+.aud-term-cmd,
+.aud-term-text {
+  white-space: pre;
+}
+
+/* 命令用正文色，$ 用强调色；输出浅一档，一眼分得出哪行是命令 */
+.aud-term-cmd {
+  color: var(--ink);
+}
+
+.aud-term-ps {
+  color: var(--acc);
+  user-select: none;
+}
+
+.aud-term-text {
+  color: var(--mut);
+}
+
+.aud-term-text.is-stderr {
+  color: var(--err);
+}
+
+/* 输出里的终端颜色和样式（exec-output.js 的 ansiNodes）：黑、白用浅一档的字色，亮白用正文色 */
+.ansi-k,
+.ansi-w {
+  color: var(--mut);
+}
+
+.ansi-r {
+  color: var(--err);
+}
+
+.ansi-g {
+  color: var(--ok);
+}
+
+.ansi-y {
+  color: var(--warn);
+}
+
+.ansi-b {
+  color: var(--ansi-blue);
+}
+
+.ansi-m {
+  color: var(--ansi-magenta);
+}
+
+.ansi-c {
+  color: var(--ansi-cyan);
+}
+
+.ansi-W {
+  color: var(--ink);
+}
+
+.ansi-bold {
+  font-weight: 600;
+}
+
+.ansi-dim {
+  opacity: 0.7;
+}
+
+.ansi-italic {
+  font-style: italic;
+}
+
+.ansi-under {
+  text-decoration: underline;
+}
+
+/* 命令和输出之间、stdout 和 stderr 之间各一条虚线；没有 stdout 时 stderr 不再画第二条 */
+.aud-term-out:not(:empty) {
+  margin: 5px -10px 0;
+  padding: 4px 10px 0;
+  border-top: 1px dashed var(--rule);
+}
+
+.aud-term-out > .aud-term-tag:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.aud-term-tag {
+  margin: 4px -10px 0;
+  padding: 3px 10px 0;
+  border-top: 1px dashed var(--rule);
+  font: 600 10.5px/1.5 var(--sans);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--err);
+}
+
+.aud-term-note,
+.aud-term-wait {
+  font: 11.5px/1.6 var(--sans);
+  color: var(--mut);
+  white-space: nowrap;
+}
+
+/* 取得慢才出现「正在取输出」，很快取到时不闪 */
+.aud-term-wait {
+  animation: fade var(--t2) var(--ease-out) var(--busy-delay) both;
+}
+
+/* 复制输出：浮在代码块右上角（和命令那一行对齐），不跟着内容滚动；悬停或聚焦这一步时出现，触屏上一直显示 */
+.aud-term-tools {
+  position: absolute;
+  top: 3px;
+  right: 0;
+  display: inline-flex;
+  /* 盖住命令的末尾时左边渐隐，底下的字不会被切成半个露在按钮旁边；右边贴着框，不留缝 */
+  padding: 0 3px 0 14px;
+  background: linear-gradient(to right, transparent, var(--pg) 12px);
+  opacity: 0;
+  transition: opacity var(--t1) var(--ease-out);
+}
+
+.aud-term-tools:empty {
+  display: none;
+}
+
+.aud-step:hover .aud-term-tools,
+.aud-step:focus-within .aud-term-tools {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .aud-term-tools {
+    opacity: 1;
+  }
+}
+
+.aud-term-tools .btn-icon {
+  width: 24px;
+  height: 24px;
+}
+
+.aud-step-hint {
+  margin: 6px 0 0;
+  font: 12px/1.55 var(--sans);
+  color: var(--mut);
+}
+
+/* 任务的详情在弹窗里（大弹窗，和回放同一个尺寸）：去掉原地展开时的框；底部的回放靠左，关闭靠右 */
+.aud-body.is-modal {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.aud-modal-lead {
+  margin-right: auto;
 }
 
 .aud-more {
@@ -4882,8 +5293,8 @@ html[data-vt="logout"] .sidebar-brand .logo {
 
 /* ---------- 终端录像的回放（审计页的弹窗） ---------- */
 
-/* 大弹窗：放得下 120 列的终端；窄屏铺满整屏（见下面的窄屏一段）。
-   min-width: 0：终端画面比弹窗宽时在画面框里横向滚动，不把弹窗撑出屏幕 */
+/* 大弹窗：任务详情和终端回放共用，放得下 120 列的终端。高度跟着内容走，最高和别的弹窗一样（窄屏是底部弹出的那种）。
+   min-width: 0：终端画面、代码块比弹窗宽时在里面横向滚动，不把弹窗撑出屏幕 */
 .modal-xl {
   max-width: 1120px;
   min-width: 0;
@@ -4903,14 +5314,8 @@ html[data-vt="logout"] .sidebar-brand .logo {
   font-variant-numeric: tabular-nums;
 }
 
-/* 回放弹窗高度固定（窄屏本来就铺满整屏）：画面框撑满剩下的高度，控件排在下面。
-   搜索结果展开时画面框让出高度，弹窗本身不出滚动条 */
-@media (min-width: 768px) {
-  .modal-dialog.replay-dialog {
-    height: calc(100dvh - 48px);
-  }
-}
-
+/* 回放弹窗跟着画面框的高度走，最高和别的弹窗一样。
+   放不下时画面框让出高度（搜索结果展开时也是），弹窗本身不出滚动条 */
 .replay-dialog .modal-body {
   flex: 1 1 auto;
   display: flex;
@@ -4926,10 +5331,11 @@ html[data-vt="logout"] .sidebar-brand .logo {
   flex-shrink: 0;
 }
 
-/* 终端画面：纸色底、细线框，宽度和下面的进度条对齐，高度由弹窗定，不跟着录像变。
-   终端按录像的行列和固定字号画，靠左上；放不下就在框里滚动 */
+/* 终端画面：纸色底、细线框，宽度和下面的进度条对齐。终端按录像的行列和固定字号画，靠左上；放不下就在框里滚动。
+   高度按内容定（脚本算好写进 --fit-h，见 replay.js 的 sizeStage） */
 .replay > .replay-stage {
-  flex: 1 1 0;
+  flex: 0 1 auto;
+  height: var(--fit-h, auto);
   min-height: 160px;
 }
 
@@ -5186,23 +5592,8 @@ html[data-vt="logout"] .sidebar-brand .logo {
   color: var(--ink);
 }
 
-/* 窄屏：播放器铺满整屏，终端画面边距收小，搜索框占一整行 */
+/* 窄屏：终端画面边距收小，搜索框占一整行 */
 @media (max-width: 767px) {
-  .modal-backdrop:has(> .modal-xl) {
-    place-items: stretch;
-  }
-
-  .modal-xl {
-    height: 100dvh;
-    max-height: 100dvh;
-    border-top: 0;
-    padding-top: env(safe-area-inset-top, 0px);
-  }
-
-  .modal-xl .modal-body {
-    flex: 1;
-  }
-
   .replay-stage {
     padding: 6px;
   }

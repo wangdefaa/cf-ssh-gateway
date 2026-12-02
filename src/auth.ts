@@ -40,6 +40,8 @@ export interface Actor {
 /** 网页签发的 token 的有效期和次数（鉴权时从库里现读） */
 export interface IssuedToken {
   id: string;
+  /** 签发时间（毫秒）。任务和后台命令按身份名归属：比它还早开的是吊销前的同名令牌留下的，不算这个令牌的 */
+  createdAt: number;
   /** 毫秒时间戳，null 表示永不过期 */
   expiresAt: number | null;
   /** null 表示不限 */
@@ -140,7 +142,13 @@ export async function authenticate(req: Request, env: Env, ctx?: ExecutionContex
         name: row.name,
         admin: false,
         scope: scopeFromRow(row),
-        issued: { id: row.id, expiresAt: row.expires_at, maxUses: row.max_uses, useCount: row.use_count },
+        issued: {
+          id: row.id,
+          createdAt: row.created_at,
+          expiresAt: row.expires_at,
+          maxUses: row.max_uses,
+          useCount: row.use_count,
+        },
       };
       const touch = touchToken(env, row.id);
       if (ctx) ctx.waitUntil(touch);

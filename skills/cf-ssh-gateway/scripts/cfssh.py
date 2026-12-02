@@ -34,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = '0.3.0'
+VERSION = '0.5.0'
 CHUNK = 32 * 1024 * 1024  # 每个上传请求 32 MiB，低于 Cloudflare 100 MB 请求体上限
 RETRIES = 3
 
@@ -505,6 +505,16 @@ def cache_opts(opts):
     }
 
 
+def run_id(v):
+    """--run 的任务 id（cfssh run start 返回的正整数），没给时返回 _UNDEF"""
+    if v is _UNDEF or v is None:
+        return _UNDEF
+    s = str(v).strip()
+    if not re.fullmatch(r'[1-9][0-9]{0,15}', s):
+        raise CliError('任务 id 必须是 cfssh run start 返回的正整数: %s' % v)
+    return int(s)
+
+
 def pick(named, positional, label):
     if named is not _UNDEF and positional is not _UNDEF:
         raise CliError('%s 不能同时用命名参数和位置参数' % label)
@@ -567,16 +577,17 @@ def cmd_list(argv, cfg):
     return 0
 
 
-def cmd_exec(argv, cfg):
-    opts, pos = parse_args(
-        argv,
-        {
-            'json': 'flag', 'no-cache': 'flag', 'cache-ttl': 'value', 'timeout': 'value',
-            'pty': 'flag', 'no-pty': 'flag', 'connection': 'value', 'command': 'value',
-            'command-file': 'value', 'directory': 'value', 'sudo': 'flag', 'su': 'flag',
-        },
-        {'-c': 'connection', '-t': 'timeout', '-d': 'directory'},
-    )
+# exec 和 job start 共用的选项
+COMMAND_OPTS = {
+    'no-cache': 'flag', 'cache-ttl': 'value', 'timeout': 'value',
+    'pty': 'flag', 'no-pty': 'flag', 'connection': 'value', 'command': 'value',
+    'command-file': 'value', 'directory': 'value', 'sudo': 'flag', 'su': 'flag', 'run': 'value',
+}
+COMMAND_ALIASES = {'-c': 'connection', '-t': 'timeout', '-d': 'directory'}
+
+
+def command_body(opts, pos, default_timeout):
+    """exec 和 job start 的请求体：连接名、命令（位置参数、--command 或 --command-file）和执行选项"""
     if opts.get('sudo') and opts.get('su'):
         raise CliError('--sudo 和 --su 不能同时使用')
     if opts.get('pty') and opts.get('no-pty'):
@@ -601,16 +612,22 @@ def cmd_exec(argv, cfg):
     if command is _UNDEF or not command:
         raise CliError('缺少命令')
     timeout_opt = positive_int(opts.get('timeout', _UNDEF), '--timeout')
-    timeout_ms = 30000 if timeout_opt is _UNDEF else timeout_opt
-    body = _strip_undef({
+    return _strip_undef({
         'connection': connection,
         'command': command,
         'directory': opts.get('directory', _UNDEF),
-        'timeoutMs': timeout_ms,
+        'timeoutMs': default_timeout if timeout_opt is _UNDEF else timeout_opt,
         'pty': True if opts.get('pty') else (False if opts.get('no-pty') else _UNDEF),
         'privilege': 'sudo' if opts.get('sudo') else ('su' if opts.get('su') else _UNDEF),
+        'run': run_id(opts.get('run', _UNDEF)),
         **cache_opts(opts),
     })
+
+
+def cmd_exec(argv, cfg):
+    opts, pos = parse_args(argv, {**COMMAND_OPTS, 'json': 'flag'}, COMMAND_ALIASES)
+    body = command_body(opts, pos, 30000)
+    timeout_ms = body['timeoutMs']
     try:
         r = request(cfg, 'POST', '/v1/exec', json_body=body, timeout_ms=timeout_ms + 60000)
     except BrokenPipeError:
@@ -786,7 +803,7 @@ def cmd_upload(argv, cfg):
         argv,
         {
             'json': 'flag', 'no-cache': 'flag', 'cache-ttl': 'value', 'timeout': 'value',
-            'recursive': 'flag', 'connection': 'value', 'local': 'value', 'remote': 'value',
+            'recursive': 'flag', 'connection': 'value', 'local': 'value', 'remote': 'value', 'run': 'value',
         },
         {'-c': 'connection', '-l': 'local', '-r': 'remote'},
     )
@@ -809,7 +826,8 @@ def cmd_upload(argv, cfg):
         raise CliError('用法: cfssh upload <连接名> <本地路径> <远端路径>')
     timeout_ms = positive_int(opts.get('timeout', _UNDEF), '--timeout')
     deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not _UNDEF else None
-    common = {'connection': connection, **cache_opts(opts)}
+    # 带了任务时每个请求都带上（建目录、准备上传、分块、下载），网关把审计挂进任务
+    common = {'connection': connection, 'run': run_id(opts.get('run', _UNDEF)), **cache_opts(opts)}
     local_path = expand_home(local)
 
     def run():
@@ -988,7 +1006,7 @@ def cmd_download(argv, cfg):
         argv,
         {
             'json': 'flag', 'no-cache': 'flag', 'cache-ttl': 'value', 'timeout': 'value',
-            'recursive': 'flag', 'connection': 'value', 'local': 'value', 'remote': 'value',
+            'recursive': 'flag', 'connection': 'value', 'local': 'value', 'remote': 'value', 'run': 'value',
         },
         {'-c': 'connection', '-l': 'local', '-r': 'remote'},
     )
@@ -1011,7 +1029,8 @@ def cmd_download(argv, cfg):
         raise CliError('用法: cfssh download <连接名> <远端路径> <本地路径>')
     timeout_ms = positive_int(opts.get('timeout', _UNDEF), '--timeout')
     deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not _UNDEF else None
-    common = {'connection': connection, **cache_opts(opts)}
+    # 带了任务时每个请求都带上（建目录、准备上传、分块、下载），网关把审计挂进任务
+    common = {'connection': connection, 'run': run_id(opts.get('run', _UNDEF)), **cache_opts(opts)}
     local_path = expand_home(local)
 
     def run():
@@ -1067,6 +1086,118 @@ def report(as_json, fn):
             print_json(j)
             return 1
         raise
+
+
+def cmd_run(argv, cfg):
+    """任务：同一台机器上的多步操作在审计里折成一条。start 输出任务 id，之后 exec/upload/download 带 --run <id>，做完 end"""
+    sub = argv[0] if argv else None
+    rest = argv[1:]
+    if sub == 'start':
+        opts, pos = parse_args(rest, {'connection': 'value', 'purpose': 'value'}, {'-c': 'connection'})
+        opt_conn = opts.get('connection', _UNDEF)
+        connection = pick(opt_conn, pos[0] if (opt_conn is _UNDEF and pos) else _UNDEF, '连接名')
+        words = pos if opt_conn is not _UNDEF else pos[1:]
+        purpose = pick(opts.get('purpose', _UNDEF), ' '.join(words) if words else _UNDEF, '目的')
+        if connection is _UNDEF or not connection:
+            raise CliError('用法: cfssh run start <连接名> "<目的>"')
+        body = _strip_undef({'connection': connection, 'purpose': purpose})
+        print_json(request(cfg, 'POST', '/v1/runs', json_body=body))
+        return 0
+    if sub == 'end':
+        opts, pos = parse_args(rest, {})
+        if len(pos) != 1:
+            raise CliError('用法: cfssh run end <任务 id>')
+        print_json(request(cfg, 'POST', '/v1/runs/end', json_body={'run': run_id(pos[0])}))
+        return 0
+    raise CliError('用法: cfssh run start <连接名> "<目的>" | cfssh run end <任务 id>')
+
+
+JOB_ID_RE = re.compile(r'[0-9a-f]{24}')
+JOB_TIMEOUT_DEFAULT = 30 * 60000
+JOB_WAIT_MAX = 25000
+
+
+def job_id(v):
+    if not isinstance(v, str) or not JOB_ID_RE.fullmatch(v):
+        raise CliError('job id 必须是 cfssh job start 返回的 24 位十六进制: %s' % v)
+    return v
+
+
+def _job_out(r):
+    return {k: v for k, v in r.items() if k != 'ok'}
+
+
+def nonneg_int(v, name):
+    if v is _UNDEF:
+        return _UNDEF
+    if isinstance(v, str) and re.fullmatch(r'[0-9]{1,15}', v.strip()):
+        return int(v.strip())
+    raise CliError('%s 必须是非负整数' % name)
+
+
+def cmd_job(argv, cfg):
+    """后台命令：start 开起来马上返回 job id，poll 按偏移取一段输出，wait 跟着输出直到结束，stop 停掉"""
+    sub = argv[0] if argv else None
+    rest = argv[1:]
+    if sub == 'start':
+        opts, pos = parse_args(rest, COMMAND_OPTS, COMMAND_ALIASES)
+        body = command_body(opts, pos, JOB_TIMEOUT_DEFAULT)
+        print_json(_job_out(request(cfg, 'POST', '/v1/jobs', json_body=body)))
+        return 0
+    if sub == 'poll':
+        opts, pos = parse_args(rest, {'wait': 'value', 'stdout-offset': 'value', 'stderr-offset': 'value'})
+        if len(pos) != 2:
+            raise CliError('用法: cfssh job poll [--wait <ms>] [--stdout-offset N] [--stderr-offset N] <连接名> <job id>')
+        wait_ms = nonneg_int(opts.get('wait', _UNDEF), '--wait')
+        if wait_ms is not _UNDEF and wait_ms > JOB_WAIT_MAX:
+            raise CliError('--wait 最长 %d 毫秒' % JOB_WAIT_MAX)
+        body = _strip_undef({
+            'connection': pos[0],
+            'job': job_id(pos[1]),
+            'stdoutOffset': nonneg_int(opts.get('stdout-offset', _UNDEF), '--stdout-offset'),
+            'stderrOffset': nonneg_int(opts.get('stderr-offset', _UNDEF), '--stderr-offset'),
+            'waitMs': wait_ms,
+        })
+        timeout = (0 if wait_ms is _UNDEF else wait_ms) + 60000
+        print_json(_job_out(request(cfg, 'POST', '/v1/jobs/poll', json_body=body, timeout_ms=timeout)))
+        return 0
+    if sub == 'wait':
+        _, pos = parse_args(rest, {})
+        if len(pos) != 2:
+            raise CliError('用法: cfssh job wait <连接名> <job id>')
+        body = {'connection': pos[0], 'job': job_id(pos[1]), 'stdoutOffset': 0, 'stderrOffset': 0, 'waitMs': 20000}
+        while True:
+            r = request(cfg, 'POST', '/v1/jobs/poll', json_body=body, timeout_ms=80000)
+            skipped = (r.get('stdoutSkipped') or 0) + (r.get('stderrSkipped') or 0)
+            if skipped:
+                write_stderr('[cfssh] 取得太慢，跳过了 %d 字节（网关每路只留最近 1 MiB）\n' % skipped)
+            write_stdout(r.get('stdout') or '')
+            write_stderr(r.get('stderr') or '')
+            body['stdoutOffset'] = r.get('stdoutOffset', body['stdoutOffset'])
+            body['stderrOffset'] = r.get('stderrOffset', body['stderrOffset'])
+            if r.get('state') != 'running' and not r.get('more'):
+                break
+        st = r.get('state')
+        code = r.get('exitCode')
+        if st == 'exited' and code == 0 and not isinstance(code, bool):
+            return 0
+        if st == 'exited':
+            write_stderr('[remote] 命令退出码 %s\n' % ('null' if code is None else _js_str(code)))
+        elif st == 'timeout':
+            write_stderr('后台命令执行超时\n')
+        elif st == 'stopped':
+            write_stderr('后台命令已被停掉\n')
+        else:
+            write_stderr('[remote] 会话异常终止（无退出状态）\n')
+        return 1
+    if sub == 'stop':
+        _, pos = parse_args(rest, {})
+        if len(pos) != 2:
+            raise CliError('用法: cfssh job stop <连接名> <job id>')
+        body = {'connection': pos[0], 'job': job_id(pos[1])}
+        print_json(_job_out(request(cfg, 'POST', '/v1/jobs/stop', json_body=body)))
+        return 0
+    raise CliError('用法: cfssh job start|poll|wait|stop ...，运行 cfssh --help 查看')
 
 
 def cmd_trust_host(argv, cfg):
@@ -1155,6 +1286,18 @@ def cmd_init(argv):
     parent = os.path.dirname(p)
     if parent:
         _makedirs_0700(parent)
+    # --force 换令牌时只换 url 和 token：文件里手工加的 Access 服务令牌、adminToken 等照旧
+    data = {}
+    if os.path.exists(p):
+        try:
+            with open(p, 'r', encoding='utf-8') as f:
+                old = json.load(f)
+            if isinstance(old, dict):
+                data = old
+        except (OSError, ValueError):
+            data = {}
+    data['url'] = opts['url'].rstrip('/')
+    data['token'] = token
     o_binary = getattr(os, 'O_BINARY', 0)
     fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | o_binary, 0o600)
     try:
@@ -1165,11 +1308,7 @@ def cmd_init(argv):
         os.close(fd)
         raise
     with fh:
-        content = json.dumps(
-            {'url': opts['url'].rstrip('/'), 'token': token},
-            indent=2,
-            ensure_ascii=False,
-        ) + '\n'
+        content = json.dumps(data, indent=2, ensure_ascii=False) + '\n'
         fh.write(content.encode('utf-8'))
     out('已写入 %s' % p)
     return 0
@@ -1276,9 +1415,16 @@ HELP = '''cfssh %s —— cf-ssh-gateway 命令行客户端
   list [--group g] [--tag t]                         列出连接
   exec [选项] <连接名> "<命令>"                       远端执行命令
        --json --timeout <ms> --directory <dir> --pty --no-pty --sudo --su
-       --connection/-c --command --command-file <文件> --no-cache --cache-ttl <ms>
-  upload [选项] <连接名> <本地路径> <远端路径>         上传（断点续传，--recursive 递归目录）
-  download [选项] <连接名> <远端路径> <本地路径>       下载（断点续传，--recursive 递归目录）
+       --connection/-c --command --command-file <文件> --no-cache --cache-ttl <ms> --run <任务 id>
+  upload [选项] <连接名> <本地路径> <远端路径>         上传（断点续传，--recursive 递归目录，--run 挂进任务）
+  download [选项] <连接名> <远端路径> <本地路径>       下载（断点续传，--recursive 递归目录，--run 挂进任务）
+  run start <连接名> "<目的>"                         开一个任务，输出任务 id（同一台机器上要做多步时用）
+  run end <任务 id>                                  结束任务，输出步数、失败和被拒绝的步数
+  job start [选项] <连接名> "<命令>"                  在后台执行要跑很久的命令，输出 job id（选项同 exec，--timeout 默认 30 分钟，最长 4 小时）
+  job wait <连接名> <job id>                          跟着输出直到命令结束，退出码同 exec
+  job poll [--wait <ms>] [--stdout-offset N] [--stderr-offset N] <连接名> <job id>
+                                                     取一段输出（JSON，带下次接着取的偏移）
+  job stop <连接名> <job id>                          停掉后台命令（发 KILL）
   trust-host --fingerprint SHA256:... <连接名>        登记主机公钥（需用户确认指纹）
   stop-daemon [连接名]                               关闭网关上的缓存连接
   whoami                                             当前令牌的名字、有效期和使用次数
@@ -1326,6 +1472,8 @@ def main(argv=None):
         'exec': cmd_exec,
         'upload': cmd_upload,
         'download': cmd_download,
+        'run': cmd_run,
+        'job': cmd_job,
         'trust-host': cmd_trust_host,
         'stop-daemon': cmd_stop_daemon,
         'whoami': cmd_whoami,

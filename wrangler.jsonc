@@ -13,8 +13,8 @@
     "not_found_handling": "none",
     "run_worker_first": true
   },
-  // 把 xterm.js 从 node_modules 复制到 public/vendor
-  "build": { "command": "node scripts/vendor.mjs" },
+  // 把 xterm.js 从 node_modules 复制到 public/vendor；给 ssh2 打上认 OpenSSH 证书的补丁（scripts/patch-ssh2.mjs）
+  "build": { "command": "node scripts/vendor.mjs && node scripts/patch-ssh2.mjs" },
   // ssh2 的 agent.js 在模块顶层用到 __dirname
   "define": { "__dirname": "\"/\"" },
   "alias": {
@@ -46,14 +46,14 @@
   // "vpc_networks": [{ "binding": "VPC_HOME", "tunnel_id": "<隧道 id>" }],
   // 当前版本的 id。在管理网页上改 VPC 网络绑定前，网关用它确认 CF_SCRIPT_NAME 指向的就是这个 Worker（见 docs/deploy.md）
   "version_metadata": { "binding": "CF_VERSION_METADATA" },
-  // 每天 UTC 19:00（北京时间 03:00）按设置页的保留期限删除旧的审计记录和留存的命令输出
+  // 每天 UTC 19:00（北京时间 03:00）按设置页的保留期限清理超期的命令输出、终端录像和审计记录
   "triggers": { "crons": ["0 19 * * *"] }
   // 必需的 Secrets：MASTER_KEY、ADMIN_TOKEN（见 .dev.vars.example）
   // 可选：API_TOKENS（JSON，{"名字": "token"}；也可以在管理网页上签发令牌），
   // ACCESS_TEAM_DOMAIN、ACCESS_AUD（开启 Cloudflare Access JWT 校验），
   // ACCESS_ADMIN_EMAILS（逗号分隔，名单里的 Access 用户登录管理网页不用输管理 token）
   // 可选：在管理网页上配置 VPC 网络绑定（见 docs/deploy.md，只在开了 Cloudflare Access 时生效）：
-  // Secret CF_API_TOKEN（wrangler secret put，权限只给编辑 Workers 脚本，不要写在这个文件里），
+  // Secret CF_API_TOKEN（wrangler secret put，不要写在这个文件里；权限给单 Worker 的 Individual Workers → Editor + Account → Connectivity Directory → Bind），
   // CF_ACCOUNT_ID（账号 id，wrangler secret put，或者写成 "vars": { "CF_ACCOUNT_ID": "<账号 id>" }），
   // CF_SCRIPT_NAME（上面的 name 改过、或者用 --env 部署时才要配：--env staging 部署出来的名字是 cf-ssh-gateway-staging）。
   // 在网页上配过绑定以后，把「设置」页给出的 vpc_networks 片段写回上面，不然下次 wrangler deploy 会把它们覆盖掉

@@ -1,6 +1,7 @@
 // 审计页：关键字搜索和筛选（写进地址栏 hash）、分页浏览的记录、按筛选条件导出 CSV / JSON Lines。
 // 一条记录一行，点一行在原地展开详情（终端会话的命令、录像回放、留存的输出），见 audit-book.js
 
+import { aliasOf } from '../aliases.js';
 import { finishAuditExport, listAudit, listAuditPage, listConnections, listTokens, startAuditExport } from '../api.js';
 import {
   EXPORT_MAX_ROWS,
@@ -46,6 +47,7 @@ function actionOptions() {
     ['exec.output.', t('查看和清理输出')],
     ['recording.', t('查看和清理录像')],
     ['shell', t('终端')],
+    ['run', t('任务')],
     ['upload.', t('上传')],
     ['download', t('下载')],
     ['read-file', t('读文件')],
@@ -60,6 +62,7 @@ function actionOptions() {
     ['key.', t('密钥变更')],
     ['token.', t('令牌变更')],
     ['known-hosts.', t('删除指纹')],
+    ['host-ca.', t('主机 CA 变更')],
     ['settings.', t('设置变更')],
     ['vpc.', t('VPC 网络变更')],
     ['audit.', t('审计清理和导出')],
@@ -118,8 +121,10 @@ export function renderAudit(container, ctx) {
 
   let env = bookEnv();
   let tokenList = [];
-  // 展开着的记录：刷新、翻页回来照样展开
+  // 展开着的记录：刷新、翻页回来照样展开。地址里带 open=<id> 时一进来就展开那条（总览的「最近失败」点进任务时用）
   const openIds = new Set();
+  const openParam = Number(ctx.query?.get('open'));
+  if (Number.isSafeInteger(openParam) && openParam > 0) openIds.add(openParam);
 
   const listWrap = h('div', { class: 'aud-list' });
 
@@ -327,7 +332,8 @@ export function renderAudit(container, ctx) {
     };
     add('', t('全部身份'));
     add('admin');
-    if (ctx.user && typeof ctx.user.name === 'string' && ctx.user.name) add(ctx.user.name);
+    // 自己的身份配了用户名映射时，选项上写起的名字（筛选照旧按原来的身份）
+    if (ctx.user && typeof ctx.user.name === 'string' && ctx.user.name) add(ctx.user.name, aliasOf(ctx.user.name) || ctx.user.name);
     add('system');
     const named = tokens.filter((x) => x && typeof x.name === 'string' && x.name);
     const byName = (a, b) => a.name.localeCompare(b.name);

@@ -1,9 +1,31 @@
+# 依赖和生成的文件
 node_modules/
 .wrangler/
-.dev.vars
-test/fixtures/
-*.log
-test/sshd/authorized_keys
-.wrangler-dev.log
 worker-configuration.d.ts
 public/vendor/
+
+# 本地密钥和测试用的凭据：不要提交
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.env
+.env.*
+!.env.example
+test/fixtures/
+test/sshd/authorized_keys
+
+# 日志
+*.log
+
+# Python（cfssh 和它的测试跑出来的）
+__pycache__/
+*.py[cod]
+
+# 系统和编辑器
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Claude Code 的本地配置
+.claude/

@@ -2,49 +2,48 @@
 
 [中文](../web-ui-api.md) | English
 
-The admin web page (`public/`) talks to the Worker over same-origin HTTP APIs and WebSocket. For client APIs, see [clients.md](clients.md).
+The admin UI (`public/`) talks to the Worker over same-origin HTTP and WebSocket. Client endpoints are in [clients.md](clients.md).
 
 ## Conventions
 
-Admin requests carry `Authorization: Bearer <admin token>` and `X-CFSSH-Web: 1`, and `content-type: application/json` when there is a body. The front end keeps the admin token in `sessionStorage` (`cfssh.adminToken`).
+Admin requests send `Authorization: Bearer <admin token>` and `X-CFSSH-Web: 1`, plus `content-type: application/json` when carrying a body. The UI keeps the admin token in `sessionStorage` (`cfssh.adminToken`).
 
-When the UI is in English, requests also carry `X-CFSSH-Lang: en`. The gateway then translates `error` in failed responses, `outcome` and `detail` in the audit list (the `detail` of terminal command entries is user input and stays as typed), and `outcome` in overview `recentFailures` into English. The database still stores Chinese. Without this header the responses are in Chinese; the CLI and MCP never send it.
+When the UI is set to English, requests add `X-CFSSH-Lang: en`. The gateway translates error messages, audit `outcome` / `detail` (except terminal command child `detail`, which is user input), and overview `recentFailures[].outcome` on output while storing Chinese in D1. CLI and MCP omit the header and receive Chinese.
 
-When Access single sign-on is on (`ACCESS_TEAM_DOMAIN`, `ACCESS_AUD` and `ACCESS_ADMIN_EMAILS` all set), the page first calls `GET /v1/whoami` without a token at startup. If the email matches an admin, it returns `sso: true`, later same-origin requests need no `Authorization`, and sign-out goes to `/cdn-cgi/access/logout`.
+With Access SSO enabled (`ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, `ACCESS_ADMIN_EMAILS`), the UI first calls `GET /v1/whoami` without a token; matching admin emails receive `sso: true`, omit `Authorization` on subsequent same-origin requests, and sign out via `/cdn-cgi/access/logout`.
 
-Timestamps are Unix time in milliseconds. Connection names in paths need `encodeURIComponent`. Success returns JSON (200 / 201). Failure returns `{"error": "...", ...}`:
+Timestamps are Unix milliseconds; connection names in URL paths must be `encodeURIComponent`-encoded. Success returns 200/201 JSON; errors return `{"error": "...", ...}`:
 
 | Status | Meaning |
 |---|---|
-| `400` | Invalid parameter or regex; a bound address changed without re-entering credentials |
-| `401` | Invalid or revoked token (`token 无效`), expired token (`token 已过期`), or the Access email is not on the admin list |
-| `403` | Not permitted; refused by command policy or token scope; privilege escalation failed; the token has used up its uses (`token 的使用次数已用完`) |
-| `404` | Resource does not exist |
-| `409` | Duplicate name, host key mismatch, resource still referenced, optimistic lock conflict, a VPC network to be removed is still used by machines |
-| `412` | Host key not registered; includes `fingerprint` and `keyType` (through jump hosts, also `hop`, `host`, `port`) |
-| `502` / `504` | SSH connection or authentication failed, or timed out; a Cloudflare API call failed (when changing VPC network bindings) |
-| `503` | Writing the audit log or the token use count failed; the operation was refused |
+| `400` | Invalid parameter or regex, or AAD-bound field changed without re-entering credentials |
+| `401` | Invalid/revoked token, expired token, or Access email not in admin list |
+| `403` | Insufficient privilege, command policy or scope denial, privilege escalation failure, or token use cap reached |
+| `404` | Resource not found |
+| `409` | Duplicate name, host key mismatch, resource in use, optimistic lock conflict, or VPC network still in use |
+| `412` | Host key not registered, with `fingerprint`, `keyType` (plus `hop`, `host`, `port` through jumps) |
+| `502` / `504` | SSH connect/auth error or timeout, or Cloudflare API error during VPC edits |
+| `503` | Audit or token use-count write failed; operation refused |
 
 ## Identity
 
 ### `GET /v1/whoami`
 
-Returns `{"name": "admin", "admin": true, "sso": false, "version": "0.4.0"}`. With no token and a non-admin Access identity, it returns 401.
+Returns `{"name": "admin", "admin": true, "sso": false, "version": "0.5.0"}`. Without a token or matching Access admin email, returns 401.
 
-Tokens issued on the web page get three more fields: `expiresAt` (millisecond timestamp, `null` means never), `maxUses` (`null` means unlimited) and `useCount` (uses so far). The admin token, static tokens in `API_TOKENS` and SSO admins do not return these fields. A token that has used up its uses can still call whoami and list machines, so the caller can see why. An expired token always gets 401.
+D1-issued tokens add `expiresAt` (ms timestamp or `null`), `maxUses` (`null` if unlimited), and `useCount`. The admin token, static `API_TOKENS`, and SSO admins omit these three fields. Exhausted tokens can still call `whoami` and list machines; expired tokens always get 401.
+
+When the admin UI (`X-CFSSH-Web: 1`) calls this as an admin, the response also includes `actorAliases` (identity aliases from Settings) for UI display; CLI calls omit it.
 
 ## Overview
 
 ### `GET /v1/admin/overview?range=24h|7d|30d`
 
-Read-only; does not write an audit entry. `range` defaults to `7d` if omitted or unrecognized. `24h` uses 24 hourly buckets and `7d` / `30d` use 7 / 30 UTC-aligned daily buckets, with the last bucket containing `now`.
+Read-only, not audited. `range` defaults to `7d`; `24h` uses 24 UTC hour buckets, `7d`/`30d` use 7/30 UTC day buckets, with the last bucket containing `now`.
 
 ```json
 {
-  "range": "7d",
-  "from": 1764028800000,
-  "now": 1764595200000,
-  "bucketMs": 86400000,
+  "range": "7d", "from": 1764028800000, "now": 1764595200000, "bucketMs": 86400000,
   "machines": { "total": 4 },
   "tokens": { "active": 3, "expiringSoon": 1, "nearLimit": 1, "exhausted": 0, "expired": 0, "revoked": 1 },
   "activity": [{ "t": 1764028800000, "ok": 42, "fail": 2, "running": 0 }],
@@ -53,184 +52,172 @@ Read-only; does not write an audit entry. `range` defaults to `7d` if omitted or
   "topActors": [{ "name": "laptop", "count": 180, "fail": 4 }],
   "topActions": [{ "action": "exec", "count": 210 }],
   "recentFailures": [
-    { "id": 98, "ts": 1764594000000, "actor": "laptop/mcp", "action": "exec", "connection": "web-1", "outcome": "error 403: Command matched the denylist; execution denied" }
+    { "id": 98, "ts": 1764594000000, "actor": "laptop/mcp", "action": "exec", "connection": "web-1", "outcome": "error 403: 命令命中黑名单，拒绝执行", "parent_id": null }
   ],
   "retention": { "days": 90, "lastPrune": null }
 }
 ```
 
-- Audit metrics include top-level entries (`parent_id IS NULL`, excluding terminal child commands) within the window (`ts >= from`), bounded by an `id` lower bound via `audit_ts` and scanned via `audit_top`. Activity and the three rankings share this single scan. Outcome grouping uses the same rules as the Audit page.
-- Windows are aligned to whole UTC hours and days, unlike the Audit page's "last 7 days", which rolls back from now. When the web UI links from the overview to the Audit page, it uses a custom range starting at `from`, so both pages count the same entries.
-- `tokens.active` includes static tokens from `API_TOKENS`. `expiringSoon` counts active tokens expiring within 7 days; `nearLimit` counts active limited tokens at 80%+ usage that are not exhausted yet.
-- `topMachines` (excluding empty `connection`), `topActors` (merging `name/mcp`, `name(email)`, and `name(email)/mcp`), and `topActions` return up to 5 entries each. `recentFailures` returns up to 10 recent failures without `detail`, with `outcome` capped at 200 characters.
+- Counts top-level audit rows in window (excluding terminal child commands), replacing `run` containers with their individual steps bucketed by step timestamp (scanning tasks opened up to 4 hours before `from` via `audit_run`). Clicking through from Overview passes `from` to Audit so totals match.
+- `tokens.active` includes static `API_TOKENS`; `expiringSoon` counts active tokens expiring within 7 days; `nearLimit` counts active capped tokens at ≥80% usage and not yet exhausted.
+- Each leaderboard returns top 5 (`topActors` merges `/mcp` and `(email)` variants; `topMachines` ignores null connections). `recentFailures` returns the latest 10 failures (including task steps with `parent_id`), no `detail`, `outcome` truncated at 200 chars.
 
 ## Machines
 
 ### `GET /v1/admin/connections`
 
-Returns an array of all machine configs (never any plaintext password or private key):
+Returns all machine configs (never plaintext credentials):
 
 ```json
 [
   {
     "name": "web-1", "group": "prod", "tags": ["web", "cn"],
     "host": "10.0.0.5", "port": 22, "username": "deploy",
-    "authType": "password", "keyId": null, "keyName": null, "pty": null,
+    "authType": "password", "keyId": null, "keyName": null, "keyCert": false, "pty": null,
     "commandWhitelist": [], "commandBlacklist": ["^rm\\s"],
     "jumpHosts": ["bastion"], "usedAsJumpBy": [], "network": null,
     "privilegeEnabled": true, "sudoUser": null, "suUser": "oracle",
-    "hasSudoPassword": false, "hasSuPassword": true, "updatedAt": 1764480000000
+    "hasSudoPassword": false, "hasSuPassword": true,
+    "sysinfo": {
+      "os": { "id": "debian", "idLike": [], "name": "Debian GNU/Linux", "version": "13", "pretty": "Debian GNU/Linux 13 (trixie)" },
+      "arch": "x86_64", "at": 1764480000000
+    },
+    "updatedAt": 1764480000000
   }
 ]
 ```
 
-`authType` is `"password"` or `"key"` (a non-null `keyId` means it references the key vault). When `pty` is `null`, no PTY is allocated by default. When `sudoUser` / `suUser` is `null`, it means `root`. `network` is the Workers VPC network the machine connects through; `null` means directly over the internet.
+`authType` is `"password"` or `"key"` (non-null `keyId` means key vault); `keyCert: true` signs short-lived user certs with that vault key; `sysinfo` is `null` if unread, with `archNote` (`denied` or `failed`) when architecture could not be read; `pty: null` defaults to no PTY; `sudoUser`/`suUser` `null` means `root`; `network` is the Workers VPC binding name (`null` for direct public connect).
 
 ### `GET /v1/admin/networks`
 
-Returns the configured Workers VPC networks, `{"networks": ["VPC_HOME"]}`: the names of the `vpc_networks` bindings currently in effect (they start with `VPC`; written in `wrangler.jsonc` or [configured in the admin page](#vpc-network-bindings)). Empty when none are configured. See [deploy.md](deploy.md#private-machines-workers-vpc) for setup.
+Returns active VPC binding names `{"networks": ["VPC_HOME"]}` (from `wrangler.jsonc` or [web UI edits](#vpc-network-bindings)), or an empty array.
 
 ### `PUT /v1/admin/connections/:name`
 
-Create a machine or replace it entirely (fields not sent are overwritten with defaults, except credentials). The connection name cannot be changed.
+Creates or replaces a machine (omitted non-credential fields reset to defaults; names cannot be renamed).
 
-The body has `host`, `port`, `username`, and optionally `group`, `tags`, `pty`, `commandWhitelist`, `commandBlacklist`, `jumpHosts`, `network`, `privilegeEnabled`, `sudoUser`, `suUser`, `sudoPassword`, `suPassword`, `expectedUpdatedAt`, plus one of three credential forms:
+Body takes `host`, `port`, `username`, optional `group`, `tags`, `pty`, `commandWhitelist`, `commandBlacklist`, `jumpHosts`, `network`, `privilegeEnabled`, `sudoUser`, `suUser`, `sudoPassword`, `suPassword`, `keyCert`, `expectedUpdatedAt`, and one credential choice:
 
-- `password`, `privateKey` (may carry `passphrase`; PEM / OpenSSH format) or `keyId`. When editing, if you send none of them, the existing credentials stay. If the existing credentials are not from the key vault, changing `host` / `port` / `username` / `network` / `jumpHosts` requires new credentials, or the call returns 400.
-- `sudoPassword` / `suPassword`: send a string to set it (no newlines, max 1024), send `null` to clear it, omit it to keep it. If you change the bound fields above and a privilege escalation password is stored, you must re-enter or clear it. If you also set `privilegeEnabled: false`, it is simply discarded. `sudoUser` / `suUser` must match `^[A-Za-z_][A-Za-z0-9_.-]{0,31}$`.
-- `jumpHosts` holds at most 3 machines, with no duplicates, not including the machine itself, and all must already exist. Regex lists are parsed as JS; one with a POSIX character class such as `[[:space:]]` returns 400.
-- `network`: `null` or omitted means a direct connection over the internet. A binding name (such as `"VPC_HOME"`) connects through that Workers VPC network; an unknown binding returns 400. It cannot be set together with `jumpHosts`: with jump hosts, the first jump host decides which network the first hop uses.
-- `expectedUpdatedAt` (optional optimistic lock): when editing, send the original `updatedAt`; when creating, send `null`; if omitted, nothing is checked. A conflict returns 409 `{"error": "...", "code": "conflict", "updatedAt": <current value or null>}`.
+- `password`, `privateKey` (optional `passphrase`, PEM / OpenSSH), or `keyId`. Omitting all three on edit keeps existing credentials; for non-vault credentials, changing `host`, `port`, `username`, `network`, or `jumpHosts` requires re-providing credentials (400 otherwise).
+- `keyCert`: valid only with `keyId` (400 with `password`/`privateKey`). Omitted with `keyId` defaults to `false`; omitted without `keyId` keeps the existing flag.
+- `sudoPassword` / `suPassword`: string sets (no newlines, ≤1,024 chars), `null` clears, omitted keeps; changing AAD-bound fields when set requires re-providing or clearing (dropped if `privilegeEnabled: false`). Target usernames must match `^[A-Za-z_][A-Za-z0-9_.-]{0,31}$`.
+- `jumpHosts`: up to 3 existing, unique, non-self machines; mutually exclusive with `network`. Unknown `network` or POSIX regex classes return 400.
+- `expectedUpdatedAt` (optimistic lock): pass prior `updatedAt` on edit, `null` on create, or omit to skip; conflicts return 409 `{"error", "code": "conflict", "updatedAt"}`.
 
-Returns `{"ok": true, "created": true|false, "updatedAt": 1764480000001}`. If the machine is another machine's jump host and `host` / `port` / `username` / `network` changed, it also returns `credentialsInvalidated: ["db-1"]`.
+Returns `{"ok": true, "created": true|false, "updatedAt": ...}`, plus `credentialsInvalidated: ["db-1"]` if this machine is a jump host whose `host`/`port`/`username`/`network` changed.
 
 ### `DELETE /v1/admin/connections/:name`
 
-Returns `{"ok": true}`. If other machines still use it as a jump host, it returns 409 `{"error": "...", "usedBy": ["db-1"]}`. In the same transaction, the machine is removed from every token's `connections`.
+Returns `{"ok": true}`, or 409 `{"error", "usedBy": ["db-1"]}` if used as a jump host. Removes the machine from all token scopes in the same transaction.
 
 ### `POST /v1/admin/test`
 
-Request `{"connection": "web-1"}`. It performs only the handshake and authentication, and returns `{"ok": true, "latencyMs": 312, "keyType": "ssh-ed25519", "fingerprint": "SHA256:..."}`. On 412 / 409 through jump hosts, it also carries `hop` (`null` for the target machine itself), `host` and `port`. A scoped token that hits a jump host outside its scope does not get these fields.
+Body `{"connection": "web-1", "sysinfo"?: true}`. Handshakes and authenticates only, returning `{"ok": true, "latencyMs": 312, "keyType": "ssh-ed25519", "fingerprint": "SHA256:..."}`. Adds `hostCa` when authenticated via host CA certificate; adds `hop` (`null` for target itself), `host`, `port` on 412/409 through jumps (omitted for out-of-scope jumps on scoped tokens). `sysinfo: true` reads and persists OS/arch (see [security.md](security.md#reading-system-info)) and adds `sysinfo` to the response. Saving a new machine or changing its address/jumps also triggers a background sysinfo read.
 
 ### `POST /v1/admin/test-draft`
 
-Test before saving: tries a connection from the form config without writing to the database. The body is the same as `PUT` (`expectedUpdatedAt` and the privilege escalation fields are ignored), plus optional `name` (for messages) and `existing` (keep the original credentials while editing; if the machine does not use the key vault, a changed address still needs new credentials). Returns the same as `test`, and on success also `route: [{"name", "host", "port"}, ...]`.
+Tests an unsaved form configuration without writing to D1. Same body as `PUT` (ignoring `expectedUpdatedAt` and privilege fields), plus optional `name` and `existing` (to reuse stored credentials while editing). Same response as `test` plus `route: [{"name", "host", "port"}, ...]`.
 
 ### `POST /v1/admin/trust-draft`
 
-Used with `test-draft` to register the fingerprint of one hop. The body is the same as `test-draft`, plus `trust: {"host", "port", "fingerprint", "keyType?"}` (`host` / `port` must be on the route). After a fresh handshake matches, it registers by `host:port` and returns `{"ok": true, "result": "added"|"exists", "host", "port", "keyType", "fingerprint"}`. It returns 400 if the hop is not on the route or the fingerprint does not match, 409 if a different fingerprint already exists, and 412 (with `hop`) if an earlier jump host is not registered.
+Trusts a hop's fingerprint during draft testing. Same body as `test-draft` plus `trust: {"host", "port", "fingerprint", "keyType?"}`. Re-handshakes to verify and saves by `host:port`, returning `{"ok": true, "result": "added"|"exists", "host", "port", "keyType", "fingerprint"}`. Off-route or mismatch returns 400; existing different fingerprint 409; earlier untrusted jump 412 with `hop`.
 
 ### `POST /v1/session/close`
 
-Request `{"connection": "web-1"}` (omit it to close all; a scoped token closes only those in scope). Returns `{"ok": true, "closed": ["web-1"]}`.
+Body `{"connection"?: "web-1"}` (omitted closes all sessions in scope), returning `{"ok": true, "closed": ["web-1"]}`.
 
 ## Command execution
 
 ### `POST /v1/exec`
 
-Request `{"connection": "web-1", "command": "uptime", "directory"?, "timeoutMs"?, "pty"?, "privilege"?}` (`timeoutMs` defaults to 30000, max 3600000; `privilege` is `"sudo"` / `"su"`).
+Body `{"connection", "command", "directory"?, "timeoutMs"?, "pty"?, "privilege"?, "run"?}` (`timeoutMs` default 30,000, max 3,600,000; `privilege`: `"sudo"` or `"su"`).
 
-Returns `{"ok": true, "exitCode": 0, "signal"?, "timedOut": false, "abnormal": false, "truncated": false, "stdout": "...", "stderr": "..."}` (each output stream is capped at 2 MiB).
+Returns `{"ok": true, "exitCode", "signal"?, "timedOut", "abnormal", "truncated", "stdout", "stderr"}` (2 MiB cap per stream). With output retention enabled, output is encrypted to R2 asynchronously after returning (see [Saved command output](#saved-command-output)).
 
-After command output retention is turned on in Settings, the gateway encrypts the output and saves it to R2 after returning. The request and response do not change, and a failed save does not affect the call. See [Saved command output](#saved-command-output) below.
-
-Privilege escalation needs `privilegeEnabled` on the machine. If it fails, the call returns 403 with `privilegeError` (`wrong_password`, `password_required`, `not_allowed`, `need_tty`, `auth_failed`); a timeout returns 504 and a dropped connection 502. For how it works, see [security.md](security.md#privilege-escalation).
+Privilege escalation failures return 403 with `privilegeError` (`wrong_password`, `password_required`, `not_allowed`, `need_tty`, `auth_failed`), timeouts 504, disconnects 502.
 
 ## Interactive terminal
 
 ### `POST /v1/admin/shell/ticket`
 
-Admin only. Request `{"connection": "web-1"}`. Returns a one-time ticket valid for 30 seconds: `{"ticket": "...", "expiresAt": 1764480030000}`.
+Admin-only. Body `{"connection": "web-1"}` → 30s one-time ticket `{"ticket": "...", "expiresAt": ...}`.
 
 ### WebSocket `GET /v1/shell?ticket=<ticket>&cols=<10..500>&rows=<5..200>&lang=<zh|en>`
 
-Build the address from the current `location` with `ws:` / `wss:`, and set `binaryType` to `'arraybuffer'`. A WebSocket cannot carry request headers, so the UI language goes in the `lang` parameter; with `lang=en`, `error` messages are in English. Request a new ticket for every reconnect. An invalid or expired ticket is rejected at the handshake.
+Build `ws:`/`wss:` from current `location` and set `binaryType = 'arraybuffer'`. `lang=en` translates `error` messages. Reconnecting requires a fresh ticket; invalid/expired tickets fail the handshake.
 
-Client → server (text JSON):
+Client → Server (text JSON):
 
-| Frame | Description |
+| Frame | Meaning |
 |---|---|
 | `{"t":"i","d":"ls\r"}` | Keyboard input (xterm `onData`) |
-| `{"t":"b","d":"..."}` | Binary input (xterm `onBinary`, each character 0–255) |
-| `{"t":"r","c":120,"r":40}` | Terminal size changed |
-| `{"t":"p"}` | Heartbeat. Send one every 25 seconds (the connection drops after 90 seconds of silence) |
+| `{"t":"b","d":"..."}` | Binary input (xterm `onBinary`, bytes 0–255) |
+| `{"t":"r","c":120,"r":40}` | Terminal resize |
+| `{"t":"p"}` | Heartbeat, recommended every 25s (90s idle closes connection) |
 
-Server → client: binary frames are UTF-8 terminal output; text JSON frames are:
+Server → Client (binary frames are UTF-8 terminal output; text JSON below):
 
-| Frame | Description |
+| Frame | Meaning |
 |---|---|
-| `{"t":"rec","on":true}` | This terminal is being recorded (sent before `ready` when terminal recording is on in Settings) |
-| `{"t":"rec","on":false,"reason":"truncated"}` | Recording stopped midway: `truncated` means the limit was reached, `failed` means a write failed. The terminal keeps working |
-| `{"t":"ready"}` | The shell is ready. Earlier input is buffered |
-| `{"t":"error","status":412,"error":"...","fingerprint"?, "keyType"?}` | An error, followed by a disconnect. `status` follows HTTP, plus `408` for the 12-hour limit, `410` for a machine that was changed or deleted, and `503`/`500` for audit failure |
-| `{"t":"exit","code":0,"signal":null}` | The remote side exited and disconnected |
+| `{"t":"rec","on":true}` | Recording is active (sent before `ready`) |
+| `{"t":"rec","on":false,"reason":"truncated"\|"failed"}` | Recording halted mid-session; terminal continues |
+| `{"t":"ready"}` | Shell ready; earlier input is buffered |
+| `{"t":"error","status":412,"error":"...","fingerprint"?,"keyType"?}` | Error before closing; HTTP codes plus `408` (12h max), `410` (machine edited/deleted), `503`/`500` (audit failure) |
+| `{"t":"exit","code":0,"signal":null}` | Remote exited and closed |
 | `{"t":"p"}` | Heartbeat reply |
 
-## Host keys
+## Host keys and host CAs
 
-- `GET /v1/admin/known-hosts`: returns an array with underscore field names, `[{host, port, key_type, fingerprint, added_at, added_by}]`.
-- `POST /v1/admin/probe`: request `{"connection": "web-1", "keyTypes"?}`. It does only the handshake and sends no credentials. Returns `{"ok": true, "host", "port", "keyType", "fingerprint", "registered": "match"|"none"|"mismatch"}` (an earlier jump host without a fingerprint returns 412 + `hop`).
-- `POST /v1/trust-host`: request `{"connection", "fingerprint", "keyType"?}`. Returns `{"ok": true, "result": "added"|"exists", "keyType", "fingerprint"}`. The fingerprint must equal the one from a fresh handshake, and an existing record is not overwritten (a mismatch returns 409).
-- `POST /v1/admin/known-hosts/delete`: request `{"host", "port"?, "keyType"?}` (`port` defaults to 22; without `keyType`, all records for that host are deleted). Returns `{"ok": true, "deleted": 1}`.
+**Host keys**
+
+- `GET /v1/admin/known-hosts`: returns `[{host, port, key_type, fingerprint, added_at, added_by}]`.
+- `POST /v1/admin/probe`: `{"connection", "keyTypes"?}`, handshakes without credentials, returns `{"ok": true, "host", "port", "keyType", "fingerprint", "registered": "match"|"none"|"mismatch"}` (untrusted jump returns 412 + `hop`).
+- `POST /v1/trust-host`: `{"connection", "fingerprint", "keyType"?}` → `{"ok": true, "result": "added"|"exists", "keyType", "fingerprint"}`; never overwrites (409 on mismatch).
+- `POST /v1/admin/known-hosts/delete`: `{"host", "port"?, "keyType"?}` (`port` defaults to 22; omit `keyType` to delete all for host) → `{"ok": true, "deleted": 1}`.
+
+**Host CAs**
+
+- `GET /v1/admin/host-cas`: returns `[{id, name, keyType, publicKey, fingerprint, hosts, comment, addedAt, addedBy}]`.
+- `POST /v1/admin/host-cas`: `{"name", "publicKey", "hosts"?}` → 201 CA object. `publicKey` accepts a standard `.pub` line or a known_hosts `@cert-authority patterns type base64` line; `hosts` accepts up to 32 wildcard patterns (`*`, `?`), defaulting to patterns parsed from `@cert-authority` (400 if none). Both sources get the same validation: only letters, digits, `. _ : -`, and wildcards; OpenSSH `!negation` and `[host]:port` forms are not supported and return 400. Supports ed25519, ECDSA, RSA; duplicate name or public key returns 409; logs `host-ca.add` before saving.
+- `DELETE /v1/admin/host-cas/:id`: returns `{"ok": true}` (404 if missing) and closes cached sessions/terminals for matching hosts, including running background commands. If some machines could not be closed it also returns `closeIncomplete: true` and `closeFailed` (machine names), and the audit outcome is `ok close-failed=N`; those sessions stay open until they idle out or the terminal closes.
 
 ## Key vault
 
-- `GET /v1/admin/keys`: returns `[{id, name, keyType, fingerprint, publicKey, comment, encrypted, createdAt, createdBy, usedBy}]`. It never returns private keys or passphrases.
-- `POST /v1/admin/keys`: returns 201 with the key object (409 for a duplicate name, 400 if parsing fails). Pick one of two forms:
-  - Generate: `{"name", "generate": true, "algorithm"?, "comment"?}`. `algorithm` defaults to `ed25519`; `ecdsa-p256/384/521` and `rsa-2048/3072/4096` are supported.
+- `GET /v1/admin/keys`: returns `[{id, name, keyType, fingerprint, publicKey, comment, encrypted, createdAt, createdBy, usedBy}]` (never private keys or passphrases).
+- `POST /v1/admin/keys`: returns 201 key object (409 duplicate name, 400 parse failure):
+  - Generate: `{"name", "generate": true, "algorithm"?, "comment"?}` (`ed25519` default, plus `ecdsa-p256/384/521`, `rsa-2048/3072/4096`).
   - Import: `{"name", "privateKey", "passphrase"?, "comment"?}`.
-- `DELETE /v1/admin/keys/:id`: returns `{"ok": true}`. If the key is still referenced, it returns 409 `{"error": "...", "usedBy": ["web-1"]}`.
-- `POST /v1/admin/keys/:id/install`: uses the machine's existing credentials to append the public key to `~/.ssh/authorized_keys`, then signs in with the new key to verify it. If `switchAuth` is true (the default), the auth method is switched. Request `{"connection", "switchAuth"?}`. Returns `{"ok": true, "installed": "added"|"exists", "verified": true, "switched": true}`. If the write succeeds but verifying the new key fails, it returns 502 `{"error", "installed"}` and does not switch.
+- `DELETE /v1/admin/keys/:id`: returns `{"ok": true}` or 409 `{"error", "usedBy"}` if referenced.
+- `POST /v1/admin/keys/:id/install`: `{"connection", "switchAuth"?}` appends the public key to `~/.ssh/authorized_keys` using current credentials, verifies login with the new key, and switches auth when `switchAuth` is true (default), returning `{"ok": true, "installed": "added"|"exists", "verified": true, "switched": true}` (502 without switching if verification fails).
 
 ## API tokens
 
-- `GET /v1/admin/tokens`: lists `source: "d1"` tokens (scope can change, can be revoked; `lastUsedAt` updates at most once a minute), `source: "secret"` tokens (from `API_TOKENS`; read-only, no scope limits) and revoked records (names can be reused). Fields: `id, name, prefix, source, createdAt, createdBy, lastUsedAt, revokedAt, connections, commandWhitelist, commandBlacklist, expiresAt, maxUses, useCount`. In `connections`, `null` means all and `[]` means none. `expiresAt: null` means never expires and `maxUses: null` means unlimited. All three are `null` for `secret` tokens.
-- `POST /v1/admin/tokens`: request `{"name", "connections"?, "commandWhitelist"?, "commandBlacklist"?, "expiresAt"?, "maxUses"?}` (only `name` is required: 1–64 characters, no whitespace, control characters or brackets; lists cannot be `null` and cannot contain newlines). `expiresAt` is a millisecond timestamp in the future, at most 3650 days away. `maxUses` is an integer from 1 to 1000000. Leaving them out or sending `null` means no limit; invalid values return 400. Returns 201 with the one-time plaintext `token` (`cfs_` + 43 characters) plus `expiresAt`, `maxUses` and `useCount: 0`. A duplicate name returns 409. If the token holding the name has expired but is not revoked, the error says to revoke it first (name uniqueness only looks at revocation).
-- `PATCH /v1/admin/tokens/:id`: updates any non-empty subset of `connections` / `commandWhitelist` / `commandBlacklist` / `expiresAt` / `maxUses` (`name` cannot change; send `[]` to clear a list). It takes effect on the next request. `expiresAt` and `maxUses` follow the same rules as issuing; `null` removes the limit. An expired token can be extended, and the limit can be lowered below the current count (the token is then used up). The use count cannot be changed (sending `useCount` returns 400). A missing token returns 404, a revoked one 409. Changes are audited as `token.update`, with `detail` saying what changed.
-- `DELETE /v1/admin/tokens/:id`: revokes immediately and returns `{"ok": true}`.
+- `GET /v1/admin/tokens`: lists `source: "d1"` (editable/revocable; `lastUsedAt` updated at most once per minute), `source: "secret"` (`API_TOKENS`, read-only, unscoped, null limits), and revoked tokens. Fields: `id, name, prefix, source, createdAt, createdBy, lastUsedAt, revokedAt, connections, commandWhitelist, commandBlacklist, expiresAt, maxUses, useCount` (`connections: null` means all, `[]` means none).
+- `POST /v1/admin/tokens`: `{"name", "connections"?, "commandWhitelist"?, "commandBlacklist"?, "expiresAt"?, "maxUses"?}`. `name`: 1–64 chars, no whitespace/control chars/parentheses/slashes. `expiresAt`: future ms timestamp ≤3,650 days; `maxUses`: 1–1,000,000 (`null`/omitted = unlimited). Returns 201 with one-time plaintext `token` (`cfs_` + 43 chars) and `useCount: 0`. Unrevoked duplicate names return 409 (including expired unrevoked tokens).
+- `PATCH /v1/admin/tokens/:id`: updates any non-empty subset of `connections`, `commandWhitelist`, `commandBlacklist`, `expiresAt`, `maxUses` (cannot rename or pass `useCount`, clear lists with `[]`). Takes effect on next request; 404 missing, 409 revoked, logged as `token.update`.
+- `DELETE /v1/admin/tokens/:id`: revokes immediately → `{"ok": true}`.
 
-Expiry and use limits also apply only to `source: "d1"` tokens. What counts as a use: every operation that writes an audit `started` entry first counts once, namely `exec`, `trust-host`, `upload/prepare`, `download`, `fs/mkdirp`, and the MCP tools `ssh_exec`, `ssh_read_file`, `ssh_write_file` and `ssh_trust_host`. Listing machines, `whoami`, `fs/stat`, `fs/walk`, chunked `PUT /v1/upload` and `session/close` do not count. The use is taken atomically by a conditional `UPDATE` before the audit entry is written, and it is not refunded when the operation is refused by policy or fails. See [security.md](security.md#token-expiry-and-use-limits).
-
-Once the uses run out, `fs/stat` and `fs/walk` also return 403 `token 的使用次数已用完`; `session/close` still works. For every identity except admins, chunked `PUT /v1/upload` accepts only uploads that token prepared itself. If a chunk does not match, it gets 403 when the uses are exhausted, or 409 (`expectedOffset: 0`) otherwise, so the client prepares again, which counts again for a limited token. An upload prepared with the last use can still finish after the uses run out. After a gateway restart, resuming also needs a new prepare.
-
-Scope limits only `source: "d1"` tokens, and the server decides it entirely from the auth result. `GET /v1/connections` and MCP `ssh_list_connections` return only machines in scope. Every other API that acts on a machine name returns 403 for a machine that is out of scope or does not exist (to prevent probing). Machine and token command lists apply together (AND), and if either side has an allowlist, the file API is disabled. When a machine is deleted, it is removed from each token's `connections` automatically (an emptied list becomes `[]`). Refused requests are audited as usual (except `/v1/fs/stat`).
+Scope, expiry, and use caps apply only to `source: "d1"` tokens. Counted operations are all machine actions that log `started`: `exec`, `jobs`, `trust-host`, `upload/prepare`, `download`, `fs/mkdirp`, and MCP `ssh_exec`, `ssh_job_start`, `ssh_read_file`, `ssh_write_file`, `ssh_trust_host`. Listing machines, `whoami`, `fs/stat`, `fs/walk`, `PUT /v1/upload`, `session/close`, `runs`, `jobs/poll`, and `jobs/stop` do not count. Atomic consumption, 403 behavior when exhausted, chunk ownership checks, and anti-probing rules are in [security.md](security.md#token-expiry-and-use-limits).
 
 ## Audit log
 
 ### `GET /v1/admin/audit?limit=100&connection=web-1`
 
-Returns an array of top-level entries (underscore field names, newest `id` first). `limit` ranges from 1 to 5000. `before` pages by cursor with `id < before`. `offset` skips pages after `before`. `count=1` returns `X-Total-Count` in the response headers (it counts at most 1000 entries further on, and adds `X-Total-More: 1` if there are more). The count follows the filters. When the count is complete (no `X-Total-More`), it also returns `X-Total-Outcomes: success=169,failure=11,denied=5,running=1`: the counted entries split by result. `denied` is entries with `error 403` and is not counted in `failure`. The split is computed in the same scan as the count and reads no extra rows.
+Returns top-level audit rows in descending `id` order (snake_case). `limit`: 1–5,000; `before`: cursor (`id < before`); `offset`: skip after `before`; `count=1` adds `X-Total-Count` (counting up to 1,000 rows, plus `X-Total-More: 1` if more exist). When the count completes, also adds `X-Total-Outcomes: success=169,failure=11,denied=5,running=1` (`denied` covers `error 403` and tasks with denied-only steps, excluded from `failure`).
 
-Filters (they can be combined; all must match):
+Filters (combinable via AND; invalid returns 400):
 
-| Parameter | Meaning |
+| Param | Description |
 |---|---|
-| `connection` | Machine name, exact match |
-| `q` | Keyword, up to 200 characters. Substring match in `detail`, `actor` and `connection`, ignoring ASCII case; `%`, `_` and `\` are plain characters. It also matches commands typed in terminals: a matching child entry returns the `shell` session it belongs to |
-| `actor` | Identity name, exact match. MCP calls are recorded as `name/mcp` and calls through Access as `name(email)`, and these forms count together: `actor=laptop` also returns `laptop/mcp` and `laptop(a@b.com)`. For MCP calls only, use `actor=laptop/mcp` |
-| `action` | Exact match. A trailing dot is a prefix: `token.` matches `token` and every `token.xxx`, and `upload.` matches `upload` and `upload.prepare`. Letters, digits and `. _ -` only, up to 64 characters |
-| `from` / `to` | Millisecond timestamps; `ts` must fall in this range (both ends included), and `from` cannot be later than `to` |
-| `outcome` | `success`, `failure` or `running`, as in the table below |
+| `connection` | Exact machine name (uses `(connection, id)` index) |
+| `from` / `to` | Inclusive ms timestamp range, `from <= to` (mapped via `ts` index to `id` bounds with a 10-minute margin) |
+| `q` | Case-insensitive ASCII substring (≤200 chars) on `detail`, `actor`, `connection`, plus terminal commands and task steps (returns their parent row) |
+| `actor` | Exact identity; base name like `laptop` also matches `laptop/mcp` and `laptop(a@b.com)`, while `laptop/mcp` matches MCP only |
+| `action` | Exact match, or prefix match when ending in `.` (e.g. `token.`); includes tasks containing matching steps (≤64 chars, alphanumeric + `. _ -`) |
+| `outcome` | `running` (`started`), `failure` (`error*`, `timeout`, `abnormal`, `stopped`, `missing`, non-zero `exit=N`, `cmd-audit-failed`, tasks with failed/denied steps), `success` (everything else, including any terminal exit code) |
 
-How results are grouped:
-
-| `outcome` parameter | Entry `outcome` |
-|---|---|
-| `running` | `started`: not finished yet, or the gateway failed before it could record the result |
-| `failure` | Starts with `error` (refused, connection or authentication failure, gateway error, interrupted export); `timeout`, `abnormal`; `missing` (the thing to delete did not exist); a command's `exit=N` with a non-zero code; a terminal entry with `cmd-audit-failed` |
-| `success` | Everything else: `exit=0`, `ok`, `added`, `exists`, `created`, `offset=N`, `started size=N` (download started), `deleted=N`, any exit code of a terminal session (shown as a neutral exit N in the list; Ctrl-C exits with 130), terminals disconnected, and so on |
-
-Filters that use an index:
-- Time range: the `ts` index finds one entry before `from` and one after `to`, and these become an `id` range, so only entries in that period are scanned.
-- Machine: uses the `(connection, id)` index.
-
-Keyword, identity, action and result have no index; they are checked row by row inside the range set above. Without a time range or a machine, that means scanning the whole table: it stops once a page is full, but scans to the end when fewer entries than a page match or when counting. D1 charges read quota by rows scanned (5 million rows a day on the free plan), so on a large table combine them with a time range or a machine.
-
-When the Audit page searches by keyword only (no time range, no machine), the query sent when typing pauses does not carry `count=1`. It fetches one extra entry instead (`limit` is the page size plus 1) to see whether more follow. It counts when you press Enter or reach the last known page.
-
-Turning time into `id` bounds leaves a 10-minute margin. A top-level entry's `ts` is taken when it is written, so it follows the same order as `id`, with errors far below the margin. Entries inserted directly into the database with a much earlier `ts` are missed by the bounds.
-
-No indexes were added for these filters: each index adds one more row write to every audit write, and the free plan allows only 100,000 row writes a day. Invalid parameters return 400.
+Only `connection` and `from`/`to` are indexed (to stay within D1's 100k daily write quota); pair keyword or actor searches with a time range or machine on large tables. For live keyword typing without `connection`/`from`/`to`, the UI omits `count=1` and fetches `limit + 1` rows until Enter or the final page.
 
 ```json
 [
@@ -238,82 +225,66 @@ No indexes were added for these filters: each index adds one more row write to e
     "detail": "mysql -u app -p*** -e 'select 1'", "outcome": "exit=0", "duration_ms": 120, "parent_id": null,
     "exec_output": "saved" },
   { "id": 40, "ts": 1764479000000, "actor": "admin", "action": "shell", "connection": "web-1",
-    "detail": "Interactive terminal 120x40", "outcome": "exit=0 in=812 out=20488 cmds=3", "duration_ms": 492000, "parent_id": null,
+    "detail": "交互式终端 120x40", "outcome": "exit=0 in=812 out=20488 cmds=3", "duration_ms": 492000, "parent_id": null,
     "exec_output": null, "recording": "saved", "command_count": 3,
-    "commands": [{ "id": 41, "ts": 1764479010000, "detail": "sudo systemctl restart nginx", "outcome": "cmd" }] }
+    "commands": [{ "id": 41, "ts": 1764479010000, "detail": "sudo systemctl restart nginx", "outcome": "cmd" }] },
+  { "id": 30, "ts": 1764478000000, "actor": "laptop", "action": "run", "connection": "web-1",
+    "detail": "升级 nginx", "outcome": "steps=2 failed=1 denied=0", "duration_ms": 61000, "parent_id": null,
+    "exec_output": null, "command_count": 2, "run": { "steps": 2, "failed": 1, "denied": 0, "last_ts": 1764478050000 },
+    "commands": [
+      { "id": 31, "ts": 1764478001000, "action": "exec", "detail": "nginx -t", "outcome": "exit=1", "duration_ms": 80, "exec_output": "saved" },
+      { "id": 33, "ts": 1764478050000, "action": "exec", "detail": "apt-get install -y nginx", "outcome": "exit=0", "duration_ms": 9000, "exec_output": "truncated" }
+    ] }
 ]
 ```
 
-`exec_output` is the command output retention marker. Only `exec` entries can have a value, and it is independent of `outcome` (the result filter looks only at `outcome`):
+Extra row fields:
 
-| `exec_output` | Meaning |
-|---|---|
-| `null` | Retention was off when the command ran, or the command never ran (refused, could not connect), or the entry is not `exec` |
-| `saved` | Output is saved and can be viewed |
-| `truncated` | Output exceeded the limit; only the beginning and the end are saved; can be viewed |
-| `empty` | The command had no output; there is no object |
-| `failed` | Saving failed (the command itself ran as usual) |
-| `expired` | Output was saved but is past its retention period or has been deleted. The database still stores `saved` / `truncated`; the list derives this from the current retention period and the time point deletion last reached, so after the period is shortened, output counts as expired before cleanup runs |
-
-Saving happens after the command returns, so an entry gets its marker a moment after the command finishes.
-
-`recording` is the terminal recording marker. Only `shell` entries can have it; entries without a recording do not carry the field:
-
-| `recording` | Meaning |
-|---|---|
-| `recording` | Being recorded (set when the first chunk is written). If the gateway restarts midway it stays at this value, and what was recorded can still be viewed |
-| `saved` | Recorded |
-| `truncated` | Hit the limit (8 MiB compressed); the rest was not recorded |
-| `failed` | A write failed: either nothing was written, or a later write failed (the part written before it can be viewed) |
-| `expired` | Was recorded but is past its retention period or has been deleted. Derived the same way as for `exec_output` |
-
-A `shell` entry carries the latest 200 `commands` (oldest first) and `command_count`. A child entry's `outcome` is `cmd` (rebuilt from keystrokes), `cmd-screen` (rebuilt from the screen), `cmd-keys` (keystroke text only) or `hidden` (no-echo input; only the prompt is recorded). For `detail` redaction rules, see [security.md](security.md#audit-and-redaction).
+- `exec_output` (only on `exec`; written async so it appears shortly after completion): `null`, `saved`, `truncated` (over 256 KiB, head/tail only), `empty`, `failed`, `expired` (computed live from retention and prune watermark).
+- `recording` (only on recorded `shell` rows): `recording` (in progress or interrupted by restart), `saved`, `truncated` (over 8 MiB), `failed`, `expired`.
+- `shell` includes up to 200 ascending `commands` and `command_count` (`outcome`: `cmd`, `cmd-screen`, `cmd-keys`, `hidden`).
+- `run` (tasks) has `outcome` `started` while active, or `steps=N failed=N denied=N` (with ` idle`/` expired` suffix if auto-closed; overdue tasks settle on list), plus live `run` counts and up to 200 `commands` (`command_count` includes upload completion entries, `run.steps` excludes them).
 
 ### `GET /v1/admin/audit?parent=40&limit=5000&after=0`
 
-Gets the commands of that terminal session (`action: "shell.cmd"`, oldest first). `after` works only with `parent` and returns child entries with `id` greater than it: when a session has more than `limit` commands, pass the last `id` of the previous page to continue.
+Returns ascending terminal child commands (`action: "shell.cmd"`) or all steps of a task. Pass the last row's `id` in `after` to paginate.
 
-A top-level `outcome` of `started` means the action has not finished or was interrupted, and `error ...` means it failed. Common `action` values: `exec`, `shell`, `upload`, `download`, `trust-host`, `probe`, `conn.create|update|delete`, `key.create|delete|install`, `token.create|update|revoke`, `known-hosts.delete`, `session.close`, `settings.update`, `audit.prune` (`actor: "system"`), `audit.export`, `audit.archive.download`, `exec.output.view`, `exec.output.prune` (`actor: "system"`), `exec.output.purge`, `recording.view`, `recording.prune` (`actor: "system"`).
+Common `action` values: `exec`, `shell`, `run`, `read-file`, `write-file`, `upload.prepare`, `upload`, `download`, `mkdirp`, `walk`, `test`, `probe`, `trust-host`, `session.close`, `conn.create|update|delete`, `key.create|delete|install`, `token.create|update|revoke`, `known-hosts.delete`, `host-ca.add|delete`, `settings.update`, `vpc.update`, `audit.export`, `audit.prune` (`actor: "system"`), `audit.archive.download`, `exec.output.view`, `exec.output.prune` (`system`), `exec.output.purge`, `recording.view`, `recording.prune` (`system`).
 
 ### Saved command output
 
 #### `GET /v1/admin/audit/exec-output?id=42`
 
-Gets the saved output of one `exec` entry; `id` is the audit entry id. Admin only; tokens get 403. It first writes an `exec.output.view` entry (`connection` is that machine, `detail` is `#<id> <the command>`) and returns 503 if that write fails; then a Durable Object fetches the object from R2, decrypts it and decompresses it. The response carries `Cache-Control: no-store`:
+Fetches saved output for a standalone `exec` row (admin-only, `Cache-Control: no-store`). Writes `exec.output.view` first (503 fail-closed), then decrypts and decompresses in a DO:
 
 ```json
 {
   "id": 42, "exitCode": 0, "signal": null, "timedOut": false, "abnormal": false,
   "captureTruncated": false, "truncated": true,
-  "stdout": { "text": "beginning…", "tail": "…end", "bytes": 812345, "omitted": 400000 },
+  "stdout": { "text": "head...", "tail": "...tail", "bytes": 812345, "omitted": 400000 },
   "stderr": { "text": "", "tail": "", "bytes": 0, "omitted": 0 }
 }
 ```
 
-- `stdout` / `stderr`: `text` is the beginning (the whole output when nothing was omitted); `tail` is the end (an empty string when nothing was omitted); `bytes` is the UTF-8 byte length of the original output; `omitted` is the number of bytes left out in the middle.
-- `truncated`: the output exceeded the per-command limit when saved (256 KiB compressed), so part of it was omitted. `captureTruncated`: a stream exceeded 2 MiB during execution and was cut off at that point.
-- An invalid `id` returns 400. An entry that does not exist, is not `exec`, has no saved output (`exec_output` is not `saved` / `truncated`), is past its retention period, a missing `ARCHIVE` bucket, or an object that is gone all return 404; only the last case leaves an `exec.output.view` entry (with `outcome` `missing`).
-- If it cannot be decrypted (`MASTER_KEY` changed, or the object in R2 was modified or moved), it returns 500 and the `outcome` of `exec.output.view` is recorded as `error 500: ...`.
+`text` holds the start (or full output when `omitted` is 0), `tail` the end, `bytes` original UTF-8 length, `omitted` skipped bytes; `truncated` flags the 256 KiB storage cap, `captureTruncated` flags the 2 MiB exec cap. Invalid `id` returns 400; missing/non-exec/unsaved/expired/no-bucket/missing-object returns 404 (only missing object logs `exec.output.view` as `missing`); decryption errors return 500.
 
-Objects are stored at `exec/YYYY/MM/DD/<13-digit millisecond timestamp>-<12-digit id>.bin` in R2. For the format and encryption, see [security.md](security.md#command-output-retention). There is no endpoint that lists all output: view it entry by entry.
+#### `GET /v1/admin/audit/run-output?run=77&id=78`
+
+Fetches saved output for an `exec` step inside a task (admin-only, `Cache-Control: no-store`). Same response and errors without logging per-step view records; rejects standalone `exec` rows. Used by task details and task replay.
 
 #### `POST /v1/admin/exec-output/purge`
 
-Deletes all saved output and terminal recordings ("Delete all output and recordings" in Settings). Admin only; tokens get 403. Returns 400 if `ARCHIVE` is not configured. It first writes an `exec.output.purge` entry (`detail` is 删除全部留存的命令输出和终端录像, "Deleted all saved command output and terminal recordings"); if that write fails it returns 503. It then deletes everything under `exec/` and `rec/` up to the same point in time and records the results in `execOutputLastPrune` and `recordingLastPrune` the same way scheduled cleanup does, so every earlier entry shows `expired`. An error on either side returns 502 and the entry's `outcome` becomes `error: ...`.
+Deletes all saved command output and terminal recordings up to now (admin-only; 400 without `ARCHIVE`). Logs `exec.output.purge` first (503 fail-closed), deletes under `exec/` and `rec/` with the same timestamp, updates `execOutputLastPrune` and `recordingLastPrune`, and returns 502 if either side fails.
 
-Returns `{"deleted": 120, "more": false, "recordingsDeleted": 3, "recordingsMore": false, "settings": {...}}`. `deleted` counts outputs and `recordingsDeleted` counts recordings (one per terminal session). Each side deletes at most 20000 objects per call; when `more` or `recordingsMore` is `true`, call again to continue. `settings` is the same as `GET /v1/admin/settings`.
-
-For a terminal still open during the deletion, chunks recorded afterwards are written after the deletion. That recording also counts as deleted, cannot be viewed, and is deleted in full when the terminal ends. `through` only moves forward, even when this runs at the same time as scheduled cleanup. If both sides fail, the error message includes both causes.
+Returns `{"deleted": 120, "more": false, "recordingsDeleted": 3, "recordingsMore": false, "settings": {...}}` (up to 20,000 objects per side per call; call again if `more` or `recordingsMore` is true).
 
 ### Terminal recordings
 
-When terminal recording is on in Settings, what the web terminal shows (output, window size changes, exit) is encrypted chunk by chunk and stored in R2 at `rec/YYYY/MM/DD/<13-digit millisecond timestamp>-<12-digit id>/<6-digit sequence>.bin`, where the timestamp and id come from the `shell` audit entry. For the format and encryption, see [security.md](security.md#terminal-recordings). Reading takes two steps, both admin only; tokens get 403.
+Admin-only, fetched in two steps (format and encryption in [security.md](security.md#terminal-recordings)):
 
 #### `GET /v1/admin/audit/recording?id=40`
 
-Returns an overview of a recording and issues a viewing ticket. `id` is the id of a `shell` entry; an invalid one returns 400. If the entry does not exist, is not `shell`, has no recording, is past its retention period, or `ARCHIVE` is not configured, it returns 404 without writing an audit entry; the same goes for a `failed` recording with no chunk written.
-
-Otherwise it first writes a `recording.view` entry (`connection` is the machine, `detail` is `#<id>`); if that write fails it returns 503. It then lists the recording's chunks (listing only, no decryption). If no chunk is left it returns 404 (录像已经不在了, "the recording no longer exists") and the `recording.view` `outcome` becomes `missing`. The response has `Cache-Control: no-store`:
+Returns metadata and a viewing ticket (`Cache-Control: no-store`). Invalid `id` 400; missing/non-shell/unrecorded/expired/no-bucket/zero-chunk failed returns 404 without auditing. Otherwise logs `recording.view` (503 fail-closed) and lists chunks (404 + `missing` if gone):
 
 ```json
 {
@@ -323,43 +294,36 @@ Otherwise it first writes a `recording.view` entry (`connection` is the machine,
 }
 ```
 
-- `status` is the marker on the audit entry (never `expired`). `chunks` is the number of consecutive chunks starting from chunk 0, and `bytes` is the total size of those objects (encrypted).
-- `ticket` is valid for 10 minutes, only for this entry and only for the identity that requested it. When it expires, call this endpoint again for a new one; that records another `recording.view`.
+`chunks` is the count of contiguous chunks starting at 0; `bytes` is total encrypted size; `ticket` is valid for 10 minutes for this row and caller only.
 
 #### `GET /v1/admin/audit/recording/chunk?id=40&seq=0&ticket=<viewing ticket>`
 
-Returns chunk `seq` (from 0). A ticket that is wrong, expired, for another entry, or requested by another identity returns 403, before any other check (so it does not reveal whether the entry exists). After that, the entry and the retention period are checked on every call: once the period is shortened or everything is deleted, a ticket in hand no longer works (404).
+Fetches chunk `seq` (0-based), not audited. Invalid, expired, or mismatched ticket returns 403; rechecks row and retention on every call (404 if expired); decryption errors return 500. Returns decrypted raw gzip bytes (`Content-Type: application/gzip`, `Cache-Control: no-store`, no `Content-Encoding`) for browser `DecompressionStream('gzip')`.
 
-Returns the decrypted chunk with `Content-Type: application/gzip` and `Cache-Control: no-store`, without `Content-Encoding`; the browser decompresses it with `DecompressionStream('gzip')`. A missing chunk returns 404; one that cannot be decrypted (`MASTER_KEY` changed, or the object in R2 was modified or moved) returns 500. Fetching chunks writes no further audit entries.
-
-Decompressed, a chunk is NDJSON with one event per line, `[interval in seconds, code, data]` (asciicast v3 style). The interval is relative to the previous event and carries across chunks. The first line of chunk 0 is the header `{"version":3,"term":{"cols":80,"rows":24,"type":"xterm-256color"},"timestamp":<start time, Unix seconds>}`. Event codes:
+Decompressed payload is asciicast v3-style NDJSON: chunk 0 starts with `{"version":3,"term":{"cols":80,"rows":24,"type":"xterm-256color"},"timestamp":<Unix sec>}`, followed by `[deltaSec, code, data]` lines (deltas continue across chunks):
 
 | Code | Data |
 |---|---|
-| `o` | Output text (UTF-8, invalid bytes replaced with U+FFFD) |
-| `r` | Window size, e.g. `"120x40"` |
-| `x` | Exit code or signal name; an empty string when the connection dropped without one. At most one, at the end |
-| `m` | Marker; `"truncated"` means recording stopped here because the limit was reached |
+| `o` | UTF-8 output text (bad bytes replaced with U+FFFD) |
+| `r` | Resize, e.g. `"120x40"` |
+| `x` | Exit code or signal name (empty string on abrupt disconnect), at most one at the end |
+| `m` | Marker, `"truncated"` when stopped due to cap |
 
 ### Export
 
-On the free plan a Worker gets only 10 ms of CPU per request, so the gateway does not build files. The web page fetches 1000 entries per page by the current filters with the `before` cursor, fetches the full command list of a terminal session with `parent` + `after` when the embedded list is incomplete, and builds a CSV (UTF-8 with BOM; cells starting with a formula character get a leading `'`) or JSON Lines file in the browser. Up to 100,000 rows; beyond that the file is cut off and the page says so. Export requests send `X-CFSSH-Lang: zh` to get the stored text without per-row translation.
+The UI paginates with `before` (1,000 rows/page, `X-CFSSH-Lang: zh` for raw Chinese, plus `parent` + `after` for long terminal sessions) and builds CSV (UTF-8 BOM, formula-safe) or JSON Lines locally (capped at 100,000 rows):
 
-The page calls two endpoints around the export so it leaves a record:
-
-- `POST /v1/admin/audit/export`: request `{"format": "csv"|"jsonl", "q"?, "connection"?, "actor"?, "action"?, "from"?, "to"?, "outcome"?}` (same filter rules as the list). It first writes an `audit.export` entry with `outcome: "started"` and the format and filters in `detail` (for example `csv q="rm" connection="web-1" from=2026-11-30T00:00:00.000Z`). If that write fails it returns 503 and the page does not export. Returns 201 `{"id": 123, "before": 123}`; `before` is the snapshot cursor, so only entries older than this record are exported.
-- `POST /v1/admin/audit/export/finish`: request `{"id", "rows", "status": "done"|"truncated"|"cancelled"|"failed"}`. Sets that entry's `outcome` to `rows=N`, `rows=N truncated`, `cancelled rows=N` or `error: 导出中断（已导出 N 行）` (shown in English in the English UI), with `duration_ms` counted from the start. It only accepts an `audit.export` entry opened by the same identity and still `started`; otherwise 404.
-
-The file is built in the browser, so the gateway cannot force the page to report back: if the page is closed halfway, the entry stays `started` (shown as "In progress" in the result filter). A canceled export produces no file, and `rows` is the number of rows fetched so far.
+- `POST /v1/admin/audit/export`: body `{"format": "csv"|"jsonl", ...filters}`, logs `audit.export` (`started`, 503 fail-closed), returns 201 `{"id", "before"}` as the snapshot cursor.
+- `POST /v1/admin/audit/export/finish`: body `{"id", "rows", "status": "done"|"truncated"|"cancelled"|"failed"}`, fills outcome and duration; matches only the same caller's `started` record (else 404).
 
 ### Archives (R2)
 
-When the `ARCHIVE` bucket is configured and the `auditArchive` setting is on, scheduled cleanup writes expired entries in batches to `audit/YYYY/MM/DD/<12-digit minId>-<12-digit maxId>.jsonl.gz` (directory date is the UTC date of the first row; one JSON object per line; custom metadata stores `rows`, `minId`, `maxId`, `minTs`, `maxTs`, and the uncompressed hex `sha256`), and deletes from D1 only after the R2 write succeeds. Admin only:
+Admin-only:
 
-- `GET /v1/admin/audit/archives?cursor=&limit=50`: lists `.jsonl.gz` archives under `audit/` in reverse key order (newest first). `limit` is 1–1000 (default 50); pass the previous response's `cursor` (the last returned key) to fetch strictly older keys. Returns `{"enabled": true, "items": [{"key", "size", "uploaded", "rows", "minId", "maxId", "minTs", "maxTs"}], "cursor": "..." | null}`. When `ARCHIVE` is not configured, returns `{"enabled": false, "items": []}`. `enabled` only says the bucket is configured: after archiving is turned off, earlier files can still be listed and downloaded.
-- `GET /v1/admin/audit/archives/download?key=...`: validates that `key` starts with `audit/`, ends with `.jsonl.gz`, contains no `..`, and is at most 256 characters (400 if invalid); returns 404 if the bucket is not configured or the object does not exist. Writes an `audit.archive.download` entry first (`detail` is `key`; returns 503 if audit writing fails), then streams the object back verbatim (`Content-Type: application/gzip`, `Content-Disposition: attachment; filename=...`) without decompressing in the Worker.
+- `GET /v1/admin/audit/archives?cursor=&limit=50`: lists `.jsonl.gz` archives under `audit/` newest-first (`limit` 1–1,000, `cursor` = previous last key) → `{"enabled": true, "items": [{"key", "size", "uploaded", "rows", "minId", "maxId", "minTs", "maxTs"}], "cursor": "..." | null}` (or `{"enabled": false, "items": []}` without `ARCHIVE`; existing files remain downloadable after disabling archiving). Custom R2 metadata holds `rows`, `minId`, `maxId`, `minTs`, `maxTs`, and uncompressed `sha256`.
+- `GET /v1/admin/audit/archives/download?key=...`: validates key (`audit/` prefix, `.jsonl.gz` suffix, no `..`, ≤256 chars; 400 invalid, 404 missing/no-bucket), logs `audit.archive.download` (503 fail-closed), and streams `application/gzip`.
 
-## Settings
+## Settings and scheduled job
 
 ### `GET /v1/admin/settings`
 
@@ -369,79 +333,51 @@ When the `ARCHIVE` bucket is configured and the `auditArchive` setting is on, sc
   "auditLastPrune": { "at": 1764529200000, "cutoff": 1756753200000, "deleted": 12, "more": false, "archived": 12, "objects": 1 },
   "auditPruneMax": 5000,
   "archiveBucket": true,
-  "auditArchive": true,
-  "auditArchiveEnabled": true,
-  "execOutput": false,
-  "execOutputEnabled": false,
-  "execOutputRetentionDays": 30,
-  "execOutputEffectiveDays": 30,
-  "execOutputMaxBytes": 262144,
+  "auditArchive": true, "auditArchiveEnabled": true,
+  "execOutput": false, "execOutputEnabled": false,
+  "execOutputRetentionDays": 30, "execOutputEffectiveDays": 30, "execOutputMaxBytes": 262144,
   "execOutputLastPrune": null,
-  "recording": false,
-  "recordingEnabled": false,
-  "recordingMaxBytes": 8388608,
+  "recording": false, "recordingEnabled": false, "recordingMaxBytes": 8388608,
   "recordingLastPrune": null,
-  "updatedAt": 1764480000000,
-  "updatedBy": "admin"
+  "actorAliases": [{ "identity": "alice@example.com", "name": "Alice" }],
+  "updatedAt": 1764480000000, "updatedBy": "admin"
 }
 ```
 
-| Field | Description |
-|---|---|
-| `auditRetentionDays` | Audit retention in days; `null` means keep forever |
-| `auditLastPrune` | Result of the last audit cleanup, `null` if there has been none. `more` being true means the per-run limit was reached. When archiving, it includes `archived` (rows written to R2) and `objects` (objects written); a direct delete has neither. On failure it includes `error` |
-| `auditPruneMax` | Maximum entries processed per cleanup |
-| `archiveBucket` | Whether the R2 bucket (`ARCHIVE` binding) is configured. Audit archiving, command output retention and terminal recording all need it |
-| `auditArchive` | The audit archiving switch; `true` when never set |
-| `auditArchiveEnabled` | Whether cleanup actually archives: `archiveBucket && auditArchive` |
-| `execOutput` | The command output retention switch; `false` when never set |
-| `execOutputEnabled` | Whether output is actually saved: `archiveBucket && execOutput` |
-| `execOutputRetentionDays` | Retention in days for output and terminal recordings, 30 by default |
-| `execOutputEffectiveDays` | The number of days cleanup of output and recordings actually uses: the shorter of this and `auditRetentionDays` |
-| `execOutputMaxBytes` | Maximum bytes saved per command (compressed) |
-| `execOutputLastPrune` | Result of the last output cleanup `{"at", "cutoff", "deleted", "more", "through", "error"?}`, `null` if there has been none. All output before `through` has been deleted; the audit list uses it to show `expired`. Deleting all output by hand is recorded here too |
-| `recording` | Terminal recording switch, `false` if never set |
-| `recordingEnabled` | Whether terminals are actually recorded: `archiveBucket && recording` |
-| `recordingMaxBytes` | Maximum bytes saved per terminal session (compressed) |
-| `recordingLastPrune` | Result of the last recording cleanup, same shape as `execOutputLastPrune` plus `objects` (R2 objects deleted); `deleted` counts recordings (one per terminal session) |
-| `updatedAt` / `updatedBy` | When and by whom the audit retention period was last changed |
+`actorAliases` holds identity aliases (sorted by `identity`) mapping Access emails or `.access` service token IDs to display names. Display only; audit logs, filters, exports, and other endpoints keep the original identity.
+
+`auditRetentionDays: null` keeps logs forever; `archiveBucket` reports whether `ARCHIVE` is bound; `*Enabled` equals `archiveBucket && toggle`; `execOutputEffectiveDays` is `min(execOutputRetentionDays, auditRetentionDays)`; `execOutputLastPrune` and `recordingLastPrune` hold `{at, cutoff, deleted, more, through, error?}` (recordings add `objects`, with `deleted` counting sessions) where `through` drives live `expired` status; `updatedAt`/`updatedBy` track the last audit retention update.
 
 ### `PATCH /v1/admin/settings`
 
-The request body is any non-empty subset of the fields below. Returns the updated settings. Each field whose value changes records one `settings.update` audit entry; unchanged values record nothing.
+Accepts any non-empty subset and returns updated settings, logging one `settings.update` per changed field:
 
 | Field | Value |
 |---|---|
-| `auditRetentionDays` | An integer from 1 to 3650, or `null` (keep forever) |
-| `auditArchive` | Boolean. `false`: cleanup deletes directly without writing to R2 |
-| `execOutput` | Boolean |
-| `execOutputRetentionDays` | An integer from 1 to 3650; also applies to terminal recordings |
-| `recording` | Boolean. Applies to terminals opened afterwards |
+| `auditRetentionDays` | integer 1–3,650, or `null` (forever) |
+| `auditArchive` | boolean (`false` deletes directly on prune) |
+| `execOutput` | boolean |
+| `execOutputRetentionDays` | integer 1–3,650 (shared with terminal recordings) |
+| `recording` | boolean (applies to newly opened terminals only) |
+| `actorAliases` | full-replacement array, up to 100 entries: `identity` is an email or `.access` service token ID (≤128 chars, lowercase, unique); `name` is 1–32 chars with no parentheses, slashes, or invisible characters. Each add/remove/rename logs one `settings.update` (combined into one entry if >10 changes) |
 
-Unknown fields, an empty body or a wrong type return 400. Without `ARCHIVE`, setting `auditArchive`, `execOutput` or `recording` to `true` returns 400; setting them to `false` is always allowed.
+Unknown fields, empty bodies, invalid types, or enabling any R2 toggle without `ARCHIVE` return 400 (disabling is always allowed). The request body is capped at 32 KiB.
 
 ### Scheduled job
 
-`wrangler.jsonc` configures a Cron Trigger that runs daily at 19:00 UTC (03:00 Beijing time) and does three things in order, all from the same point in time:
-
-1. Deletes command output older than `execOutputEffectiveDays` (under `exec/` in R2, at most 20000 objects per run) and records `exec.output.prune` when something was deleted or an error occurred. It still runs after retention is turned off; it is skipped if retention has never been turned on.
-2. Deletes terminal recordings past the same period (under `rec/` in R2, at most 20000 objects per run) and records `recording.prune` when something was deleted or an error occurred. It still runs after recording is turned off; it is skipped if recording has never been turned on.
-3. Cleans up audit entries by `auditRetentionDays`, including terminal child entries, processing at most 5000 per run (to protect the D1 free write quota). When `auditArchiveEnabled` is true, it hands the job to the `AuditArchiver` DO to archive to R2 before deleting; otherwise it deletes directly. It records `audit.prune` whenever entries are processed or an error occurs.
-
-Output and recordings are deleted before audit entries are cleaned up, so they never outlive their audit entries.
+`wrangler.jsonc` triggers daily at 19:00 UTC (03:00 Beijing time), using one cutoff timestamp in order: prune expired command outputs (up to 20,000, `exec.output.prune`) → prune expired terminal recordings (up to 20,000 objects, `recording.prune`) → prune expired audit rows and terminal child commands (up to 5,000 rows; archived via `AuditArchiver` DO first when enabled, `audit.prune`). Features never enabled are skipped; disabled features still prune previously saved data.
 
 ## VPC network bindings
 
-View and change Workers VPC network bindings on the Settings page. To change bindings, the gateway calls the Cloudflare API with `CF_API_TOKEN` and edits this Worker's own `settings`. It only touches bindings of type `vpc_network` named `VPC` or `VPC_…`; all other bindings are inherited as they are. See [security.md](security.md#configuring-network-bindings-in-the-admin-page) for the security considerations and [deploy.md](deploy.md#configure-network-bindings-in-the-admin-page-optional) for setup.
+Security details in [security.md](security.md#configuring-network-bindings-in-the-admin-page); setup in [deploy.md](deploy.md#configure-network-bindings-in-the-admin-page-optional).
 
 ### `GET /v1/admin/vpc`
 
-Admin identity only; API tokens get 403.
+Admin-only (403 for API tokens):
 
 ```json
 {
-  "editable": true,
-  "blocked": null,
+  "editable": true, "blocked": null,
   "bindings": [
     { "name": "VPC", "target": "cf1:network", "machines": ["db-ro"], "live": true },
     { "name": "VPC_HOME", "target": "2f0c7a1e-3b4d-4c5e-8f90-a1b2c3d4e5f6", "machines": [], "live": false }
@@ -451,88 +387,45 @@ Admin identity only; API tokens get 403.
     { "name": "VPC_HOME", "target": "2f0c7a1e-3b4d-4c5e-8f90-a1b2c3d4e5f6" }
   ],
   "drift": false,
-  "snippet": "\"vpc_networks\": [\n  { \"binding\": \"VPC\", \"network_id\": \"cf1:network\" },\n  { \"binding\": \"VPC_HOME\", \"tunnel_id\": \"2f0c7a1e-3b4d-4c5e-8f90-a1b2c3d4e5f6\" }\n]",
+  "snippet": "\"vpc_networks\": [...]",
   "readError": null,
-  "lastApplied": {
-    "at": 1764560000000, "by": "admin(a@b.com)",
-    "versionId": "11111111-1111-4111-8111-111111111111", "fromVersionId": "00000000-0000-4000-8000-000000000000"
-  }
+  "lastApplied": { "at": 1764560000000, "by": "admin(a@b.com)", "versionId": "...", "fromVersionId": "..." }
 }
 ```
 
-| Field | Description |
-|---|---|
-| `editable` | Whether changes are allowed; equals `blocked === null` |
-| `blocked` | Why changes are not allowed: the first matching reason in order, `null` when allowed. See the table below |
-| `bindings` | The VPC bindings currently in effect, sorted by name. When changes are allowed, this is what the Cloudflare API returns; otherwise the API is not called and only the binding names in env are listed, with `target` set to `null` |
-| `bindings[].target` | `cf1:network` (the whole account network), `cf1:vnet:<uuid>` (a virtual network) or a tunnel id (UUID), all lowercase. If Cloudflare returns a form the gateway does not recognize, it is passed through as is or `null` |
-| `bindings[].machines` | Names of the machines that connect directly through this network, sorted by name. Machines behind jump hosts are not counted |
-| `bindings[].live` | Whether the running version has this binding. `false` right after saving, while the new version is not in effect yet |
-| `saved` | The list last applied from the admin page, `[{"name", "target"}]`; `null` if never applied |
-| `drift` | `saved` is not `null` and does not match what is in effect (name or target), for example after `wrangler deploy` overwrote it. When targets cannot be read, only names are compared |
-| `snippet` | Text for `vpc_networks` that can be pasted into `wrangler.jsonc`. Built from `saved`; without `saved` it is built from `bindings`, and is an empty string if any of those targets cannot be read |
-| `readError` | When `blocked` is `read-failed`, the relayed Cloudflare error (no token; already translated when the UI is in English); otherwise `null` |
-| `lastApplied` | Time, identity, new version id (`versionId`) and the version id from before the change (`fromVersionId`; roll back to it to undo) of the last successful apply; `null` if none. Either version id is `null` when it could not be looked up |
-
-| `blocked` | Meaning |
-|---|---|
-| `no-access` | Cloudflare Access is not configured |
-| `no-access-user` | Access is configured, but this request did not come from a person signed in through Access: the JWT has no `email`, for example because it used an Access service token |
-| `not-admin` | Not an admin identity (API tokens cannot reach this endpoint; kept as a safeguard) |
-| `no-api-token` | `CF_API_TOKEN` or `CF_ACCOUNT_ID` is not configured |
-| `read-failed` | The first four are satisfied, but reading the current bindings from Cloudflare failed; the reason is in `readError` |
+- `editable` is `blocked === null`. `blocked` reports the first failing gate: `no-access`, `no-access-user` (JWT lacks `email`, e.g. service token), `not-admin`, `no-api-token` (missing `CF_API_TOKEN` or `CF_ACCOUNT_ID`), or `read-failed` (details in `readError`).
+- `bindings` is sorted by name: authoritative from Cloudflare API when editable, or env binding names with `target: null` when blocked. `target` is lowercase `cf1:network`, `cf1:vnet:<uuid>`, or tunnel UUID; `machines` lists direct machines (excluding jump downstream); `live` flags whether this running version already has the binding.
+- `saved` is the last list applied from the UI; `drift` flags a mismatch between `saved` and live bindings (e.g. overwritten by `wrangler deploy`); `snippet` is the ready-to-paste `wrangler.jsonc` block; `lastApplied` records new/previous version IDs (`fromVersionId` for rollback).
 
 ### `PUT /v1/admin/vpc`
 
-Can only be sent from the admin page (a same-origin request with `X-CFSSH-Web: 1`). The body is the complete target list, which replaces the whole set, plus the `bindings` the page last saw from `GET` as `base`. "Reapply" sends `saved` as `bindings` and the current `bindings` as `base`.
+Same-origin admin UI requests only (`X-CFSSH-Web: 1`). Replaces all managed VPC bindings and requires the previously read `bindings` as `base` ("Reapply" sends `saved` as `bindings` and current `bindings` as `base`):
 
 ```json
 {
-  "bindings": [ { "name": "VPC", "target": "cf1:network" }, { "name": "VPC_HOME", "target": "2f0c7a1e-3b4d-4c5e-8f90-a1b2c3d4e5f6" } ],
-  "base": [ { "name": "VPC", "target": "cf1:network" } ]
+  "bindings": [{ "name": "VPC", "target": "cf1:network" }],
+  "base": [{ "name": "VPC", "target": "cf1:network" }]
 }
 ```
 
-- `bindings[].name`: `VPC`, or `VPC_` followed by uppercase letters, digits or underscores; no duplicates; at most 20. Renaming is not supported (credential ciphertexts bind the network name): you can only add, remove, or change the target.
-- `bindings[].target`: `cf1:network`, `cf1:vnet:<uuid>` or a tunnel UUID. Upper and lower case are both accepted and stored in lowercase. An empty array removes every VPC binding.
-- `base`: required. The `bindings` returned by the last `GET`; only `name` and `target` of each item are used (`target` may be `null`). The gateway compares it with the bindings it just read from Cloudflare, ignoring order and case; a mismatch means someone else changed them.
-- Extra fields in the items of both arrays are ignored, so the `bindings` returned by `GET` can be sent as `base` unchanged.
+`name` must be `VPC` or `VPC_[A-Z0-9_]+` (unique, up to 20, cannot rename); `target` accepts `cf1:network`, `cf1:vnet:<uuid>`, or tunnel UUID (normalized to lowercase); empty array removes all VPC bindings. Extra fields in items are ignored; `base` comparison ignores order and case.
 
-Order of checks and responses:
+Responses:
 
 | Case | Response |
 |---|---|
-| Conditions not met | `403`, `{"error", "blocked"}`, where `blocked` is one of the first four values above. A failed `vpc.update` entry is recorded |
-| Not a same-origin request from the admin page | `403`, without `blocked`. A failed `vpc.update` entry is recorded |
-| Invalid body, or `base` missing | `400` |
-| No `version_metadata` binding, or `CF_SCRIPT_NAME` does not point to this Worker (the running version's id is not among that script's deployments) | `409`; nothing was changed |
-| Listing deployments or reading the current bindings from Cloudflare failed | `502`; `error` relays Cloudflare's status, error code and message. A failed `vpc.update` entry is recorded |
-| The current bindings do not match `base` | `409`, `{"error", "stale": true}`. Refresh and change again; do not retry automatically |
-| A new name collides with another binding (such as a variable with the same name) | `409` |
-| A network to be removed is still used by machines | `409`, `{"error", "inUse": [{"name", "machines"}]}`. `error` lists at most 5 machines, then the total count |
-| The audit `started` write failed | `503`; the change request was not sent |
-| Cloudflare clearly refused the change (4xx) | `502`; the audit entry records the failure. No automatic retry |
-| No result for the change request (timeout, dropped connection, 5xx), and a re-read shows the bindings did not become what was requested | `502`; the audit entry records the failure. Refresh and try again |
-| No result for the change request, and the re-read failed too | `504`, `{"error", "unknown": true}`; `error` ends by saying the outcome is unknown and to refresh. Only ask the user to refresh; do not retry |
-| Changed, but the result could not be saved to settings | `500`, asking you to refresh and save the current list again; the audit result is still `ok …`, with `settings-not-saved` |
-| Success (including no result, then confirmed by the re-read) | `200`, same shape as `GET`. The new version takes a few seconds to go live, so new bindings usually still have `live: false` |
+| Gate failed / not same-origin admin UI | `403` (includes `blocked` on gate failure), logs failed `vpc.update` |
+| Invalid body or missing `base` | `400` |
+| Missing `version_metadata` or `CF_SCRIPT_NAME` mismatch | `409`, nothing changed |
+| Reading deployments or bindings failed | `502`, logs failed `vpc.update` |
+| Live bindings differ from `base` | `409` `{"error", "stale": true}`; refresh before retrying |
+| Name collides with another binding type | `409` |
+| Removed network still used by machines | `409` `{"error", "inUse": [{"name", "machines"}]}` |
+| Audit `started` write failed | `503`, PATCH not sent |
+| Cloudflare 4xx refusal (incl. 10214/10215 undeployed/gradual rollout) | `502`, no retry, logs failure |
+| PATCH lost/5xx, re-read shows unchanged | `502`, logs failure |
+| PATCH lost/5xx, re-read also failed | `504` `{"error", "unknown": true}`; prompt refresh, do not retry |
+| Bindings applied, failed to save settings | `500`, audit still `ok … settings-not-saved` |
+| Success (including confirmed via re-read) | `200`, same shape as `GET` (`live` is usually `false` right after saving) |
 
-While there is an undeployed version or a gradual rollout in progress, Cloudflare refuses the change (error codes 10214 / 10215). `error` then says to deploy first and try again, followed by the original error.
-
-The audit action is `vpc.update`, written as `started` before the change: `detail` looks like `修改 VPC 网络绑定：VPC=cf1:network → VPC=cf1:network、VPC_HOME=2f0c…` (an empty list is written as 「无」; translated when the UI is in English). A successful `outcome` starts with `ok`, followed by these parts as they apply:
-
-| Part | Meaning |
-|---|---|
-| `version=<id>` | The new version id; left out when it could not be looked up |
-| `from=<id>` | The version id from before the change, for rolling back |
-| `rechecked` | No result came back for the change request, and a re-read confirmed it took effect |
-| `settings-not-saved` | The bindings were changed, but the result could not be saved to settings (the API returns 500) |
-
-The token never appears in any error, audit entry or log.
-
-Cloudflare endpoints used, all under `https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/workers/scripts/{script name}`:
-
-1. `GET /deployments`: confirm the running version is among them and note the version from before the change.
-2. `GET /settings`: read all current bindings.
-3. `PATCH /settings`: `multipart/form-data` with one `settings` part (`application/json`) containing `{"bindings": [...]}`; non-VPC bindings are written as `{"type": "inherit", "name": "…"}`. Sent once.
-4. `GET /deployments`: look up the new version id. If step 3 got no result, `GET /settings` runs once more first to confirm.
+Audit `vpc.update` records before → after bindings in `detail`; successful `outcome` starts with `ok` plus optional `version=<id>`, `from=<id>`, `rechecked`, `settings-not-saved`. Calls go to `api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/workers/scripts/{script}` in order: `GET /deployments` → `GET /settings` → `PATCH /settings` (`multipart/form-data`, non-VPC bindings passed as `{"type":"inherit","name":"…"}`, single attempt) → `GET /deployments` (re-checking `GET /settings` first if PATCH outcome was uncertain).

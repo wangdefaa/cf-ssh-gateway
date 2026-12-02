@@ -11,6 +11,7 @@ export interface ConnInput {
   privateKey?: string;
   passphrase?: string;
   keyId?: string;
+  keyCert?: boolean;
   group?: string | null;
   tags?: string[];
   pty?: boolean | null;
@@ -27,6 +28,8 @@ export interface ValidConnInput {
   privateKey?: string;
   passphrase?: string;
   keyId?: string;
+  /** 用密钥库的密钥签发短期证书登录。undefined：没给 keyId 时沿用原来的设置 */
+  keyCert?: boolean;
   group: string | null;
   tags: string[];
   pty: boolean | null;
@@ -137,6 +140,8 @@ export function validateConnInput(body: unknown, existing: boolean): ValidConnIn
   if ([hasPw, hasKey, hasKeyId].filter(Boolean).length > 1) return 'password、privateKey、keyId 只能三选一';
   if (!hasPw && !hasKey && !hasKeyId && !existing) return '新连接必须提供 password、privateKey 或 keyId';
   if (hasKeyId && !isKeyId(b.keyId)) return 'keyId 非法';
+  if (b.keyCert !== undefined && b.keyCert !== null && typeof b.keyCert !== 'boolean') return 'keyCert 必须是布尔值';
+  if (b.keyCert === true && (hasPw || hasKey)) return 'keyCert 只能和密钥库的密钥（keyId）一起用';
   if (b.passphrase !== undefined && b.passphrase !== '' && !hasKey) return 'passphrase 只能和 privateKey 一起使用';
   if (hasKey && !/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(b.privateKey as string)) {
     return 'privateKey 必须是私钥文件内容（不是路径）';
@@ -191,6 +196,7 @@ export function validateConnInput(body: unknown, existing: boolean): ValidConnIn
     privateKey: hasKey ? (b.privateKey as string) : undefined,
     passphrase: hasKey && typeof b.passphrase === 'string' && b.passphrase ? b.passphrase : undefined,
     keyId: hasKeyId ? (b.keyId as string) : undefined,
+    keyCert: hasKeyId ? b.keyCert === true : typeof b.keyCert === 'boolean' && !hasPw && !hasKey ? b.keyCert : undefined,
     group: group as string | null,
     tags,
     pty: pty as boolean | null,
@@ -329,6 +335,10 @@ export function shQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * 先进目录再执行。目录进不去就整条不执行：命令里有 ; 或换行时，`cd … && 命令` 只拦得住第一段，
+ * 后面的会在登录目录里照常执行
+ */
 export function withDirectory(directory: string | undefined, command: string): string {
-  return directory ? `cd -- ${shQuote(directory)} && ${command}` : command;
+  return directory ? `cd -- ${shQuote(directory)} || exit 1\n${command}` : command;
 }

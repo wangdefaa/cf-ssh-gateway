@@ -1,7 +1,8 @@
 // 审计账簿：按天分组的时间线。终端会话下面挂着这次输入的命令（已在网关打码），录了像的还有回放入口。
 
+import { actorLabel } from './actor.js';
 import { listAudit } from './api.js';
-import { formatDuration, h, svgIcon } from './dom.js';
+import { formatBytes, formatDuration, h, svgIcon } from './dom.js';
 import { renderOutputLine } from './exec-output.js';
 import { renderRecordingLine } from './replay.js';
 import { lang, locale, t } from './i18n.js';
@@ -24,6 +25,7 @@ const byLang = (build) => {
 export const actionMeta = byLang(() => ({
   exec: [t('命令'), 'play'],
   shell: [t('终端'), 'terminal'],
+  run: [t('任务'), 'audit'],
   upload: [t('上传'), 'upload'],
   'upload.prepare': [t('上传'), 'upload'],
   download: [t('下载'), 'download'],
@@ -44,10 +46,13 @@ export const actionMeta = byLang(() => ({
   'token.update': [t('修改令牌'), 'token'],
   'token.revoke': [t('吊销令牌'), 'token'],
   'known-hosts.delete': [t('删除指纹'), 'trash'],
+  'host-ca.add': [t('登记主机 CA'), 'shield'],
+  'host-ca.delete': [t('删除主机 CA'), 'trash'],
   'session.close': [t('断开连接'), 'close'],
   'settings.update': [t('修改设置'), 'settings'],
   'audit.export': [t('导出审计'), 'download'],
   'audit.prune': [t('清理审计'), 'trash'],
+  'audit.archive.download': [t('下载归档'), 'download'],
   'exec.output.view': [t('查看输出'), 'eye'],
   'exec.output.prune': [t('清理输出'), 'trash'],
   'exec.output.purge': [t('删除全部输出'), 'trash'],
@@ -55,6 +60,14 @@ export const actionMeta = byLang(() => ({
   'recording.prune': [t('清理录像'), 'trash'],
   'vpc.update': [t('修改 VPC 网络'), 'settings'],
 }));
+
+/** 任务里一步的名字：命令不写名字，直接列命令；上传分准备和完成两条 */
+export function stepLabel(action) {
+  if (action === 'exec') return null;
+  if (action === 'upload.prepare') return t('准备上传');
+  if (action === 'upload') return t('上传完成');
+  return (actionMeta()[action] || [action])[0];
+}
 
 export const shellReasons = byLang(() => ({
   'closed by admin': t('配置变更，已断开'),
@@ -95,11 +108,39 @@ export function withMasks(text) {
 /** 认不出的结果超过这么多字符就不放右侧一栏 */
 const OUTCOME_INLINE_MAX = 24;
 
+/**
+ * 任务的统计：审计列表带着实时数的（row.run），没有就从结束时写下的结果（steps=N failed=N denied=N）里读
+ */
+export function runStats(row) {
+  if (row && row.run) return row.run;
+  const m = String((row && row.outcome) || '').match(/^steps=(\d+) failed=(\d+) denied=(\d+)/);
+  return m ? { steps: Number(m[1]), failed: Number(m[2]), denied: Number(m[3]) } : { steps: 0, failed: 0, denied: 0 };
+}
+
+/**
+ * 这条 run 记录是不是一个开起来过的任务。开任务时就被拒绝的（范围外、次数用完、机器不存在）
+ * 也记成 action=run，结果是 error …，它没有步骤，要按普通的失败来画
+ */
+export function runOpened(row) {
+  const o = String((row && row.outcome) || '');
+  return o === 'started' || /^steps=\d+ /.test(o);
+}
+
+/** 任务的结果：几步，失败、被拒绝几步；还在进行的前面写「进行中」 */
+export function runSummary(stats, running) {
+  const parts = [t('{n} 步', { n: stats.steps })];
+  if (stats.failed) parts.push(t('失败 {n}', { n: stats.failed }));
+  if (stats.denied) parts.push(t('被拒绝 {n}', { n: stats.denied }));
+  if (running) return { text: [t('进行中'), ...parts].join(' · '), tone: 'warn' };
+  return { text: parts.join(' · '), tone: stats.failed ? 'err' : stats.denied ? 'warn' : 'ok' };
+}
+
 /** 结果一栏：文字、语气（ok / err / warn / 空），单独一行的错误说明（error）和补充说明（note） */
 export function describeOutcome(row) {
   const o = String(row.outcome || '');
   const dur = row.duration_ms !== null && row.duration_ms !== undefined ? formatDuration(row.duration_ms) : '';
   const join = (...xs) => xs.filter(Boolean).join(' · ');
+  if (row.action === 'run' && runOpened(row)) return runSummary(runStats(row), o === 'started');
   if (o === 'started') return { text: t('进行中'), tone: 'warn' };
   let m = o.match(/^error (\d{3}): ([\s\S]*)$/);
   if (m) {
@@ -119,6 +160,16 @@ export function describeOutcome(row) {
   m = o.match(/^exit=(\S+)/);
   if (m) return { text: join(`exit ${m[1]}`, dur), tone: m[1] === '0' ? 'ok' : 'warn' };
   if (o === 'ok') return { text: join(t('完成'), dur), tone: 'ok' };
+  // 命令超时、连接异常断开（和非零退出码一样算失败）
+  if (o === 'timeout') return { text: join(t('已超时'), dur), tone: 'warn' };
+  if (o === 'abnormal') return { text: join(t('异常关闭'), dur), tone: 'warn' };
+  // 后台命令被停掉
+  if (o === 'stopped') return { text: join(t('已停止'), dur), tone: 'warn' };
+  // 下载：开始传的时候记下文件大小；读文件：读到多少字节；写文件：新建的还是覆盖了原文件
+  m = o.match(/^(started|ok) size=(\d+)$/);
+  if (m) return { text: join(m[1] === 'started' ? t('开始') : t('完成'), formatBytes(Number(m[2])), dur), tone: 'ok' };
+  if (o === 'created') return { text: join(t('新建'), dur), tone: 'ok' };
+  if (o === 'overwritten') return { text: join(t('覆盖'), dur), tone: 'ok' };
   if (o === 'missing') return { text: join(t('不存在'), dur), tone: 'warn' };
   if (o === 'added') return { text: join(t('已登记'), dur), tone: 'ok' };
   if (o === 'exists') return { text: join(t('已存在'), dur), tone: 'ok' };
@@ -161,6 +212,15 @@ export function describeOutcome(row) {
       : { text: join(t('导出 {n} 行', { n }), dur), tone: 'ok' };
   }
   if (/^cancelled rows=\d+$/.test(o)) return { text: join(t('已取消'), dur), tone: 'warn' };
+  // 看任务的输出：能看的有几步
+  m = o.match(/^steps=(\d+)$/);
+  if (m) return { text: join(t('{n} 步', { n: Number(m[1]) }), dur), tone: 'ok' };
+  // 准备上传：从头传，或者从某个位置接着传
+  m = o.match(/^offset=(\d+)$/);
+  if (m) {
+    const n = Number(m[1]);
+    return { text: join(n ? t('从第 {n} 字节续传', { n }) : t('开始'), dur), tone: 'ok' };
+  }
   // 认不出的结果：短的照原样放右侧，长的单独占一行，不把右侧一栏撑宽
   if (o.length > OUTCOME_INLINE_MAX) return { text: dur, tone: '', note: o };
   return { text: join(o, dur), tone: '' };
@@ -305,7 +365,7 @@ export function renderEntry(row, { showConnection = true } = {}) {
       showConnection && row.connection
         ? h('a', { class: 'mono', href: `#/machines/${encodeURIComponent(row.connection)}` }, row.connection)
         : null,
-      h('span', { class: 'entry-who' }, row.actor || ''),
+      row.actor ? h('span', { class: 'entry-who' }, actorLabel(row.actor)) : null,
     ),
     h('span', { class: ['entry-res', res.tone ? `is-${res.tone}` : ''] }, res.text),
     renderDetail(row),

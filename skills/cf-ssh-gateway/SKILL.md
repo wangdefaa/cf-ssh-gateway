@@ -54,13 +54,13 @@ python3 <本技能目录>/scripts/cfssh.py init --url <网关地址> --token-std
 
 令牌可能设了有效期和使用次数上限。`cfssh whoami` 输出当前令牌的 `expiresAt`（毫秒时间戳，`null` 永不过期）、`maxUses`（`null` 不限）和 `useCount`（已用次数）。
 
-- 操作被拒绝或失败也算一次；`list`、`whoami`、`stop-daemon` 不算。各命令怎么算：
-  - `exec`、`trust-host`：每次一次。
+- 操作被拒绝或失败也算一次；`list`、`whoami`、`stop-daemon`、`run start`、`run end`、`job poll`、`job wait`、`job stop` 不算。各命令怎么算：
+  - `exec`、`job start`、`trust-host`：每次一次。
   - `upload`：单文件一次；`--recursive` 是每个文件一次，加上每个目录一次（目标目录本身也算一个）。
   - `download`：每个文件一次，`--recursive` 列目录不算。
   - 传输中断后续传（cfssh 自动重试，或重新执行同一条命令），每重来一次再算一次。
 - 次数紧张时先用 `whoami` 看剩多少，合并命令，别做多余的试探；递归传目录前先估一下文件数和目录数。次数用完后列目录也会被拒。
-- 报「token 已过期」（401）：令牌过期了。报「token 的使用次数已用完」（403）：次数用完了。这两种都不要重试，也不要换写法绕过，告诉用户去管理网页的「令牌」页延长有效期、调高上限，或签发新令牌后让用户自己运行 `init --force` 写入。cfssh 会在报错下面多打一行提示，`--json` 时在 `hint` 字段里。
+- 报「token 已过期」（401）：令牌过期了。报「token 的使用次数已用完」（403）：次数用完了。这两种都不要重试，也不要换写法绕过，告诉用户去管理网页的「令牌」页延长有效期、调高上限，或签发新令牌后让用户自己运行 `init --force` 写入（只换地址和令牌，配置里的其他项保留）。cfssh 会在报错下面多打一行提示，`--json` 时在 `hint` 字段里。
 
 ## 主机公钥
 
@@ -86,6 +86,12 @@ cfssh upload [--recursive] [--json] "<连接名>" <本地路径> <远端路径>
 cfssh download [--recursive] [--json] "<连接名>" <远端路径> <本地路径>
 cfssh stop-daemon [连接名]                                          # 关闭网关上的缓存连接
 cfssh whoami                                                        # 当前令牌的名字、有效期和已用次数
+cfssh run start "<连接名>" "<目的>"                                 # 开一个任务，输出 {"run": 任务 id, ...}
+cfssh run end <任务 id>                                             # 结束任务，输出步数、失败和被拒绝的步数
+cfssh job start [exec 的选项] "<连接名>" "<命令>"                 # 在后台执行，输出 {"job": id, ...}
+cfssh job wait "<连接名>" <job id>                                 # 跟着输出直到结束，退出码同 exec
+cfssh job poll [--wait ms] [--stdout-offset N] [--stderr-offset N] "<连接名>" <job id>   # 取一段输出（JSON）
+cfssh job stop "<连接名>" <job id>                                 # 停掉后台命令
 ```
 
 返回值：
@@ -95,6 +101,30 @@ cfssh whoami                                                        # 当前令�
 - `upload` / `download` 成功时输出 `File uploaded successfully` / `File downloaded successfully`。中断后重新执行同一条命令即可续传。
 - 单文件上传不会创建远端目录，目录要先存在；`--recursive` 会自动建目录。
 
+## 任务
+
+预计在同一台机器上要做 3 步以上（执行命令、传文件）时，先开一个任务，审计里这些步骤折成一条，管理员一眼能看出是一件事。只做一两步时不用开。
+
+1. `cfssh run start "<连接名>" "<目的>"`：目的写一句这次要做什么（比如「升级 nginx 到 1.27」），最多 120 字。输出里的 `run` 是任务 id。
+2. 之后的 `exec`、`job start`、`upload`、`download` 都加 `--run <任务 id>`（写在连接名之前）。MCP 是 `ssh_run_start` 返回的 `runId`，`ssh_exec`、`ssh_job_start`、`ssh_read_file`、`ssh_write_file` 带上它。
+3. 做完运行 `cfssh run end <任务 id>`（MCP 是 `ssh_run_end`）。
+
+- 一个任务只用于一台机器，换机器就再开一个。
+- 任务空闲 15 分钟（有步骤还在跑时不算空闲）、开了 4 小时或满 500 步后自动结束，再带这个 id 会被拒绝（409）：重新开一个任务，接着做，不要去掉 `--run` 硬跑。
+- 开任务、结束任务不占使用次数；任务里的每一步照常计次、照常检查令牌范围和命令名单，「安全确认」的要求也不变。
+
+## 后台命令
+
+要跑很久的命令（编译、安装、备份，预计超过一分钟）用后台命令，不要把 `exec` 的 `--timeout` 拉得很长干等。
+
+1. `cfssh job start "<连接名>" "<命令>"`：选项和 `exec` 一样（`--timeout` 默认 30 分钟，最长 4 小时，`--run` 挂进任务）。输出里的 `job` 是 id。
+2. `cfssh job wait "<连接名>" <job id>`：跟着输出直到命令结束，退出码和 `exec` 一样。等不了那么久时用 `job poll` 取一段，把返回的 `stdoutOffset`、`stderrOffset` 填进下次的 `--stdout-offset`、`--stderr-offset`；`--wait 20000` 让网关等到有新输出再返回。
+3. 要中途停掉用 `cfssh job stop "<连接名>" <job id>`，停之前按「安全确认」告诉用户。
+
+- MCP 是 `ssh_job_start`、`ssh_job_poll`、`ssh_job_stop`。只有开命令的那个身份能取输出、停掉它：CLI 开的用 CLI 取，MCP 开的用 MCP 取。
+- 一台机器同时最多 4 条；结束后结果留 10 分钟（最多留最近 8 条），之后取不到。每路只留最近 1 MiB，取得太慢会跳过一部分（`stdoutSkipped`）；要完整输出就让命令自己写文件。
+- 网关重启会丢掉还在跑的命令（取输出报 404），远端进程不一定跟着结束：先用 `ps` 看看再决定是否重跑。
+
 ## 注意
 
 - 提权用 `--sudo` / `--su`（MCP 是 `ssh_exec` 的 `privilege`），以机器设置里的目标用户（默认 root）执行，密码由网关输入。机器没开提权时返回 403，告诉用户要在管理网页的机器设置里允许，不要自己把 `sudo -S`、`echo 密码 |` 之类拼进命令。提权只支持非交互命令；提权执行的命令同样要先按「安全确认」征得用户同意。
@@ -102,7 +132,7 @@ cfssh whoami                                                        # 当前令�
 - 网关版没有 SOCKS 代理。
 - cfssh 访问网关时会用 `HTTPS_PROXY` 环境变量和系统代理设置；本机地址不走代理。
 - 报「证书校验失败」时，多半是 python.org 安装包装的 Python 没装根证书：告诉用户运行一次它自带的「Install Certificates.command」，不要关掉证书校验。
-- 命令末尾启动后台进程时要重定向输出：`> /tmp/x.log 2>&1 < /dev/null &`，否则会一直等到超时。
+- 命令末尾启动后台进程时要重定向输出：`> /tmp/x.log 2>&1 < /dev/null &`，否则会一直等到超时。要等结果的长命令用上面的「后台命令」。
 - 命令和输出都可能被网关留存：命令一定记审计，管理员开了「命令输出留存」时 stdout / stderr 也会存下来供事后查看。不要为了看一眼就把密钥、口令整段打印出来（`cat .env`、`env`），用不显示内容的办法检查（比如 `test -n "$VAR"`、`grep -c KEY= .env`）。
 - `pkill -f` / `pgrep -f` 会匹配到执行命令的 shell 自身，要用 `pkill -f 'name[.]log'` 这种写法排除。
 - `cfssh admin ...` 需要管理 token，只在用户明确要求管理连接时使用。

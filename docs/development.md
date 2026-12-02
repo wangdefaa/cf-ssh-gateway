@@ -18,81 +18,74 @@ npm run dev                  # http://127.0.0.1:8787/
 
 ## 测试
 
-改完代码下面几项都要过：
+改完代码下面几项都要通过：
 
 ```bash
-npm run typecheck            # TypeScript
-npm run test:ui-lint         # CSP、禁 innerHTML、无外部资源、界面文字都有英文
-npm run test:unit            # 脱敏、终端还原、审计导出、审计归档、命令输出留存、终端录像、总览统计、Access、令牌范围、提权、cfssh、报错英文（无需起网关）
+npm run typecheck            # TypeScript 类型检查
+npm run test:ui-lint         # CSP、禁 innerHTML、无外部资源、网页双语漏翻
+npm run test:unit            # 全部纯逻辑单测、CLI 与网关报错双语（无需起网关，证书单测需本机 ssh-keygen）
 npm run test:e2e             # 端到端与安全回归（需 sshd 和 dev server 在跑）
-npm run test:e2e:ui          # 管理页接口：令牌、密钥库、安装公钥、终端 WS、命令审计、设置、命令输出留存、终端录像
+npm run test:e2e:ui          # 管理页接口与终端 WebSocket（需 sshd 和 dev server 在跑）
 ```
 
-CLI 单测默认调 `python3`，验证别的版本设 `CFSSH_PYTHON=/usr/bin/python3 node test/unit-cli.mjs`。`cfssh.py` 需保持兼容 Python 3.8。
+CLI 单测默认调 `python3`，验其他版本设 `CFSSH_PYTHON=/usr/bin/python3 node test/unit-cli.mjs`。`cfssh.py` 需保持兼容 Python 3.8。
 
 ## 目录
 
 | 路径 | 内容 |
 |---|---|
-| `src/` | Worker 与 DO：路由和定时任务（`index.ts`）、鉴权（`auth.ts`、`access.ts`）、管理接口（`admin.ts`、`settings.ts`、`overview.ts`）、审计归档纯逻辑与 `AuditArchiver` DO（`archive.ts`、`archiver.ts`）、命令输出留存（纯逻辑 `execout.ts`，读写和清理 `execstore.ts`）、终端录像（纯逻辑 `recording.ts`，读写和清理 `recstore.ts`）、`SshSession`（`session.ts`、`shell.ts`、`sftp.ts`）、MCP（`mcp.ts`）、策略与范围（`policy.ts`、`scope.ts`）、提权（`privilege.ts`）、脱敏与终端还原（`redact.ts`、`termaudit.ts`）、加密（`crypto.ts`）、Workers VPC 网络绑定（`network.ts`）、在网页上配置 VPC 绑定（Cloudflare API 客户端 `cfapi.ts`，纯逻辑 `vpc.ts`，接口 `vpcroute.ts`） |
-| `public/` | 管理网页，原生 ES 模块，无构建步骤，`app/views/` 每页一个文件（总览页在 `overview.js`）。公共部分在 `app/`：`dom.js`（构造 DOM 和各种组件）、`motion.js`（动效的底层工具）、`ledger.js`（审计时间线，机器详情页用；结果的说法、命令子记录这些审计页也共用）、`audit-book.js`（审计页的记录行和点开后的详情）、`exec-output.js`（查看留存的命令输出）、`replay.js`（终端录像播放器）、`term-theme.js`（终端配色和字体，终端页和播放器共用）、`csi-guard.js`（写进 xterm 前压住超大的序列参数，终端页和播放器共用）、`audit-export.js`（审计筛选和导出，纯函数） |
-| `migrations/` | D1 迁移，按编号递增，只增不改（最新的是 `0009_exec_output.sql`） |
+| `src/` | Worker 与 DO：入口/定时任务（`index.ts`）、鉴权/Access（`auth.ts`、`access.ts`）、管理/设置/身份别名/总览（`admin.ts`、`settings.ts`、`aliases.ts`、`overview.ts`）、`SshSession`（`session.ts`、`shell.ts`、`sftp.ts`、`jobbuf.ts`）、MCP（`mcp.ts`）、策略/提权/加密/证书/系统信息（`policy.ts`、`scope.ts`、`privilege.ts`、`crypto.ts`、`sshcert.ts`、`sysinfo.ts`）、审计/脱敏/归档/留存/录像/任务（`redact.ts`、`termaudit.ts`、`archive.ts`、`archiver.ts`、`execout.ts`、`execstore.ts`、`recording.ts`、`recstore.ts`、`run.ts`）、VPC 绑定与 Cloudflare API（`network.ts`、`cfapi.ts`、`vpc.ts`、`vpcroute.ts`） |
+| `public/` | 原生 ES 模块前端，无构建步骤。页面在 `app/views/`（每页一文件）；公共模块在 `app/`：`dom.js`（组件与 DOM 构造）、`motion.js`（动效工具）、`ledger.js` / `audit-book.js` / `audit-export.js` / `actor.js` / `aliases.js`（审计展示与导出、身份的显示名）、`exec-output.js`（命令输出查看）、`replay.js` / `run-replay.js` / `run-script.js`（录像与任务回放）、`term-theme.js` / `csi-guard.js`（终端样式与 CSI 限流）、`os-icons.js`（发行版图标） |
+| `migrations/` | D1 迁移，按编号递增，只增不改（最新 `0013_certs.sql`） |
 | `skills/cf-ssh-gateway/` | Agent Skill：`SKILL.md` 和命令行 `scripts/cfssh.py` |
-| `test/` | 单测（`unit-*.mjs`，审计导出是 `unit-audit-export.mjs`，审计归档是 `unit-archive.mjs`，命令输出留存是 `unit-execout.mjs`，终端录像是 `unit-recording.mjs`，总览统计是 `unit-overview.mjs`，在网页上配置 VPC 绑定是 `unit-vpc.mjs`）、端到端、ui-lint 和测试 sshd |
+| `test/` | 单测（`unit-*.mjs`）、端到端（`e2e.mjs`、`e2e-ui.mjs`）、`ui-lint.mjs` 和测试 `sshd/` |
 
 ## 实现要点
 
 ### Workers 适配与 CPU 限额
 
-- `ssh2` 锁定在 `1.17.0`。`poly1305.js`（运行时编 Wasm）和原生模块 `cpu-features` 在 `wrangler.jsonc` 里 alias 到 `src/shims/`；Workers 无 `chacha20`，ssh2 自动回退到 `aes-gcm` / `aes-ctr`；`agent.js` 顶层用的 `__dirname` 由 `define` 注入。
-- 免费版 Worker 单请求只有 10ms CPU，Durable Object 有 30 秒。生成密钥、解析带口令私钥（`prepareKey`）以及保存前测试（`test-draft` / `trust-draft`）用 `newUniqueId()` 拉起一次性 `SshSession` 处理，不写存储；DO 偶发平台错误换实例重试一次。定时归档审计时的 JSONL 序列化、SHA-256 和 gzip 压缩同样放进独立的 `AuditArchiver` DO（`src/archiver.ts`），核心纯逻辑拆在 `src/archive.ts` 方便直接单测。
-- 命令输出留存也一样：gzip、AES-GCM 加解密都在 DO 里。写在执行命令的那个 `SshSession` 里，命令返回之后用 `ctx.waitUntil` 在后台做（`recordExecOutput`），不拖慢 exec；读用 `newUniqueId()` 开一次性实例（`readExecOutput`），拼好的 JSON 以字节返回，Worker 不解析直接转交；清理在 `AuditArchiver` 里。key、打包、截断、加密、清理的纯逻辑在 `src/execout.ts`。
-- 终端录像同样在 DO 里压缩、加密：`runShell` 里的 `Recorder`（`src/recording.ts`）攒事件，满 60 秒、估计压缩后够 64 KiB（压缩比按上一块估）或压缩前满 1 MiB 打一块，一次只写一块，写不过来时把攒着的合成一块，每块最多等 30 秒。录像的调用都包在自己的 try/catch 里，不走 `guard()`（那会断开终端）。读用一次性实例：元数据接口只列对象，取块接口解密后原样返回 gzip，浏览器解压。
+- `ssh2` 锁定在 `1.17.0`。`poly1305.js`（运行时编 Wasm）和原生模块 `cpu-features` 在 `wrangler.jsonc` alias 到 `src/shims/`；Workers 无 `chacha20`，ssh2 自动退回 `aes-gcm` / `aes-ctr`；`agent.js` 顶层的 `__dirname` 由 `define` 注入。
+- 免费版 Worker 单请求仅 10ms CPU，DO 有 30 秒。生成密钥、解析口令私钥（`prepareKey`）、保存前试连（`test-draft` / `trust-draft`）以及读取留存输出/录像块，都用 `newUniqueId()` 拉起一次性 `SshSession` 处理不落盘，遇平台偶发错误换实例重试一次。定时归档的序列化、SHA-256、gzip 及 R2 清理放在 `AuditArchiver` DO（`archiver.ts`），纯逻辑拆在 `archive.ts` / `execout.ts` / `recording.ts` 以便单测。
+- 命令输出留存在执行命令的 DO 里用 `ctx.waitUntil` 后台异步压缩加密（`recordExecOutput`），不拖慢 `exec`；读取由一次性 DO 拼好 JSON 字节，Worker 不解析直接转交。
+- 终端录像由 `runShell` 里的 `Recorder` 攒事件，满 60 秒、估压缩后 64 KiB 或压缩前 1 MiB 切块，单飞写入，写不过来时合并积压，单块最多等 30 秒。录像调用全包在独立 try/catch 里，不走会断连的 `guard()`。回放时 DO 解密后原样转交 gzip 给浏览器解压。
 
-### 会话、跳板与提权
+### 会话、跳板、VPC 与证书
 
-- 每个连接名对应一个 DO，缓存 SSH 连接（空闲 180 秒关闭）；`exec` 只在确认命令未发出（通道拒开、连接已断）时换连接重试。
-- 跳板在 `session.ts` 逐跳握手，首跳 TCP、后续用上一跳的 `forwardOut`。首跳设了网络时，`ssh/socket.ts` 改用 VPC 绑定的 `connect()`：它总是先成功，隧道那头连不上只表现为流被关闭，所以对方没发过一个字节流就断了的，换成「经网络 X 连不上」。
-- 本地验证 VPC：临时给 `wrangler.jsonc` 的副本加 `vpc_networks` 绑定并设 `"remote": true`，`wrangler dev -c` 指向它。远程绑定要 `wrangler login`，Worker 名字对应的 workers.dev 地址不能在 Access 后面（非交互环境拿不到 Access 凭据），换个名字即可。
-- 在网页上配置 VPC 绑定（`GET` / `PUT /v1/admin/vpc`）：`cfapi.ts` 调 Cloudflare API，API 地址和 `fetch` 只能在代码里注入（给单测用），没有对应的环境变量，线上固定请求 `api.cloudflare.com`。校验、门槛、inherit 拼装、漂移和修改流程（`applyVpcUpdate`，外部动作全部注入）在 `vpc.ts`，`test/unit-vpc.mjs` 用假的 `fetch` 测，包括「审计写不进去就不 PATCH」的顺序、`base` 对不上、脚本名对不上、修改请求没收到结果后的重读。本地没配 Access，`test/e2e.mjs` 只能测到只读和 403；真的改绑定要部署后在自己的账号上实测：加一个隧道绑定、连一台内网机器、再删掉，顺便看一眼审计里的版本 id（`version=`、`from=`）和 `wrangler deploy` 之后的「重新应用」。`wrangler.jsonc` 里的 `version_metadata` 绑定（`CF_VERSION_METADATA`）给出当前版本的 id，修改前用它确认 `CF_SCRIPT_NAME` 指向的就是自己。
-- 提权逻辑拆在纯函数 `privilege.ts`（单测 `test/unit-privilege.mjs`）。
-- 网页终端每标签独立连接，发送缓冲超 8 MiB 时暂停读远端输出。
+- 每个连接名对应一个 DO，SSH 连接空闲 180 秒关闭；`exec` 仅在确认命令未发出（通道拒开、连接已断）时换连接重试。
+- 跳板在 `session.ts` 逐跳握手，首跳 TCP、后续用上一跳 `forwardOut`。首跳配了 VPC 时，`ssh/socket.ts` 走 VPC 绑定的 `connect()`：它会先成功，隧道侧不可达只表现为零字节断流，据此转为 502「经网络 X 连不上」。
+- 本地测 VPC：复制一份 `wrangler.jsonc` 加 `vpc_networks` 并设 `"remote": true`，用 `wrangler dev -c` 启动（需 `wrangler login`，且 Worker 名对应的 `workers.dev` 地址不能套 Access，换个临时名即可）。
+- 网页改 VPC 绑定（`cfapi.ts` / `vpc.ts` / `vpcroute.ts`）：API 地址和 `fetch` 仅支持代码注入供 `unit-vpc.mjs` 单测，线上写死 `api.cloudflare.com`；修改前凭 `version_metadata` 绑定（`CF_VERSION_METADATA`）核对 `CF_SCRIPT_NAME` 指向自身。本地无 Access，`e2e.mjs` 只测只读和 403；真实修改需上线在自己账号实测新增、连内网、删除、核对审计 `version=`/`from=` 以及部署后的「重新应用」。
+- OpenSSH 证书：`scripts/patch-ssh2.mjs` 按源码锚点给 `ssh2` 打补丁（协商证书算法、用证书公钥验握手、用户证书签名写回 `ssh-ed25519`），`npm install` 后与 `wrangler dev` / `deploy` 前自动幂等运行；升级 ssh2 若锚点失配会直接报错退出。用户证书用 `certifiedKey` 包装临时私钥对象，仅覆写 `type` 和 `getPublicSSH()` 返回证书，通过 `authHandler` 交由 ssh2 签名。证书解析/校验/签发在 `sshcert.ts`，单测用本机 `ssh-keygen` 交叉验证。
+- 提权逻辑拆在纯函数 `privilege.ts`。网页终端每标签独立连接，发送缓冲超 8 MiB 时暂停读远端输出。
 
 ### 多语言
 
-- 网页：代码里直接写中文原文 `t('添加机器')`、`t('已删除 {n} 条', { n })`，英文在 `public/app/locales/en.js`，单复数写成 `{ one, other }`。语言存在 `localStorage` 的 `cfssh.lang`，没选过就跟随浏览器。切换时原地重画当前页面，不刷新，打开的终端不断开；所以 `t()` 要在渲染时调用，不要在模块顶层算好存起来。说明页的大段内容中英各写一份。
-- 网关：报错照常写中文，英文在 `src/locales/en.ts`，`${...}` 按顺序写成 `{0}`、`{1}`。网页请求带 `X-CFSSH-Lang: en`，`index.ts` 出口把 4xx/5xx 的 `error` 翻成英文，审计列表翻 `outcome` / `detail`，终端 WebSocket 用地址参数 `lang`。先整句匹配再按模板匹配，占位符抓到的内容递归再翻一次，所以套着别的报错的句子也能整句翻。命令行和 MCP 不带标记，收到中文。
-- 检查：ui-lint 查网页里的中文都包在 `t()` 里、都有英文；`test/unit-i18n.mjs` 查网关里每条中文都有英文、占位符对得上。只写日志的中文在那一行加 `// i18n-skip`。
+- 网页中文直接写进 `t('添加机器')`、`t('已删除 {n} 条', { n })`，英文放 `public/app/locales/en.js`（复数用 `{ one, other }`）。语言存 `localStorage` 的 `cfssh.lang`，切换时原地重画不刷新页面、不断开终端，因此 `t()` 须在渲染时调用，不能在模块顶层缓存。说明页正文单独维护中英两份。
+- 网关报错和审计原文写中文，英文放 `src/locales/en.ts`（模板占位符按序 `{0}`、`{1}`）。网页带 `X-CFSSH-Lang: en`（终端 WebSocket 用查询参数 `lang=en`），`index.ts` 出口先整句后模板匹配并递归翻译嵌套占位符；CLI 和 MCP 不带标记，收到中文。
+- `test:ui-lint` 和 `unit-i18n.mjs` 会查漏翻和占位符不匹配；只进日志不给用户看的中文加 `// i18n-skip`。
 
 ### 动效
 
-- 时长和曲线都是 `public/app.css` 里 `:root` 的变量，脚本里不写毫秒数（要用时用 `motion.js` 的 `cssMs('--t2')` 读）。
-  - 时长：`--t1` 120ms（按下、颜色）、`--t2` 200ms（展开、淡入）、`--t3` 260ms（弹窗、整块进场）、`--t-out` 140ms（退场，比进场快）、`--t-move` 滑块移动、`--t-hl` 1400ms（底色高亮退去）、`--stagger` 24ms（逐行错开）。
-  - 曲线：`--ease-out`（进场，`--ease` 是它的别名）、`--ease-in`（退场）、`--ease-move`（位置移动）、`--spring`（滑块，用 `linear()` 写的弹簧；浏览器不认 `linear()` 时等于 `--ease-move`，时长也短一些）。
-  - 等待：`--busy-delay` 200ms（过了这么久才显示忙碌、加载中、变淡）、`--busy-min` 400ms（忙碌态一旦出现至少停这么久）、`--tip-delay` / `--tip-warm`（悬停提示）。
-- 几条规矩：
-  - 请求期间按钮用 `busyAfter`，不要直接改按钮文字。等 `done()` 结束再关弹窗或报错。
-  - 报错位用 `alertSlot`。请求进行中不要先收起旧报错，等有结果再 `show` / `hide`，页面才不会缩一下又撑开。
-  - 较长的说明（配置方法、计数规则、背景解释）用 `infoTip(content)` 放在标签旁的 ⓘ 里，页面上只留标签；`content` 可以是返回节点的函数，显示时才算，能跟着状态变。必须一直看见的安全提醒不收。用不了的选项不藏，禁用并用 `data-tip` 说明原因。
-  - 折叠块（`collapsible`、`alertSlot`）收起时不占地方，补回来的间距写在 `.collapse-inner` 的伪元素里，不要给 `.collapse-inner` 加内边距（收起后内边距还占着）。
-  - 列表用 `loadInto` 加载。刷新不清空旧内容；行上写 `data-row-key`，新增和变了的行会亮一下。翻页、换筛选条件这类整批换数据的，调用时传 `{ mark: false }`。
-  - 退场先加类名（`.is-leaving` / `.is-closing`），再 `afterAnimations(el)` 等播完才移除，不要 `setTimeout` 写死时长。
-  - 进场用 `@starting-style` 加过渡（菜单、下拉、弹窗），中途可以打断；一次性的关键帧动画播完要去掉类名，不然重画时会重播。
-  - 整页级的切换（语言、主题、登录和退出）用 `withViewTransition(update, kind)`，`kind` 写到 `<html data-vt>`，样式在 `app.css` 的「视图过渡」一段。浏览器不支持时直接切换。回调里要同步把画面换好（登录、退出用 `navigateNow`，不等 `hashchange`）。
-- 减少动态效果（`prefers-reduced-motion`）：去掉位移和缩放，保留淡入淡出和颜色变化。`app.css` 里那一段把过渡限制在透明度和颜色上，带位移的关键帧换成只有透明度的版本，闪烁块停住，视图过渡只剩整页淡入淡出（语言、主题直接切换）。新加带位移的关键帧，要在那一段里补一个同名的版本。
-- 终端页：标签按会话增删（不整排重建）。状态条展开、收起期间不重排终端，过渡结束后只 `fit` 一次，远端也只收到一次窗口大小。
+- 时长与曲线全部使用 `public/app.css` `:root` 变量，脚本里不硬写毫秒（需要时用 `motion.js` 的 `cssMs('--t2')`）：
+  - 时长：`--t1` 120ms（按下/颜色）、`--t2` 200ms（展开/淡入）、`--t3` 260ms（弹窗/整块进场）、`--t-out` 140ms（退场）、`--t-move`（滑块）、`--t-hl` 1400ms（高亮退去）、`--stagger` 24ms（错开）。
+  - 曲线：`--ease-out`（别名 `--ease`）、`--ease-in`、`--ease-move`、`--spring`（`linear()` 弹簧，不支持时退回 `--ease-move`）。
+  - 等待：`--busy-delay` 200ms、`--busy-min` 400ms、`--tip-delay` / `--tip-warm`。
+- 常用约定：按钮忙碌用 `busyAfter` 并等 `await done()` 后再关弹窗或报错；报错位用 `alertSlot`（请求中不提前收起旧错）；长解释收进 `infoTip(content)` ⓘ，但安全提醒不收，不可用项禁灰加 `data-tip`；折叠块间距写在 `.collapse-inner` 伪元素上；列表用 `loadInto` + `data-row-key`（翻页和换筛选传 `{ mark: false }`，总览换时间范围这类要重播进场的传 `{ enter: true }`）；退场加 `.is-leaving`/`.is-closing` 后用 `afterAnimations(el)` 移除；进场优先 `@starting-style`，一次性动画播完清类名；整页切换用 `withViewTransition(update, kind)` 且回调内同步换画面（如 `navigateNow`）。
+- 减弱动态效果（`prefers-reduced-motion`）：去掉位移和缩放，保留淡入淡出和颜色变化。新增带位移的关键帧须在 `app.css` 该段补一份纯透明度同名版本。
+- 终端页按会话增删标签，状态条过渡结束后才 `fit` 一次，避免向远端连发窗口尺寸。
 
 ### 文件传输、并发与审计
 
-- SFTP 读写最多保持 32 个 32KB 在途请求。上传按 32 MiB 分块写同目录 `.<名>.cfssh-part` / `.cfssh-meta`，同路径串行、仅同源文件续传；递归下载客户端校验相对路径防穿越。
-- 机器 `updated_at` 单调递增，`PUT` 带 `expectedUpdatedAt` 时靠条件 `UPDATE` 判冲突。
-- 审计列表用 `before` 游标翻页，单次最多计 1000 条（`X-Total-More`），避免 D1 全表读计费。本地 `npm run dev` 带 `--test-scheduled`，访问 `/__scheduled?cron=0+19+*+*+*` 可手动跑审计清理。
-- 命令输出留存：Worker 写完 `started` 把那一行的 `id` 和 `ts` 交给 DO（`audited()` 的回调参数），R2 的 key 由这两个值算出，查看时凭审计行就能找到对象。标记写在 `audit.exec_output` 一列，不动 `outcome`，结果筛选不用改。清理不逐行改库，只在设置里记一个时间点（`execOutput.lastPrune.through`），列表把更早的 `saved` / `truncated` 显示成 `expired`。本地的 R2 可以用 `npx wrangler r2 object get|put|delete cf-ssh-gateway-audit/<key> --local` 直接读写，和 `npm run dev` 是同一份状态（e2e 用它放过期对象、检查密文）。
-- 测试 sshd 用 `--hostname cfssh-target` 启动，该名字仅容器内可解析，经 `127.0.0.1:2222` 跳板才能连到；容器内 `nopw` 免密 sudo，`tester` 需密码，`su` 切 `admin2`。暂未实现 SOCKS 代理。
+- SFTP 读写最多 32 个 32KB 在途请求。上传按 32 MiB 分块写同目录 `.<名>.cfssh-part` / `.cfssh-meta`，同路径串行、仅同源文件续传；递归下载客户端校验相对路径防穿越。
+- 机器 `updated_at` 单调递增，`PUT` 带 `expectedUpdatedAt` 靠条件 `UPDATE` 判乐观锁冲突。
+- 审计列表用 `before` 游标翻页、单次最多计 1000 条（`X-Total-More`），控 D1 读取额度。本地 `npm run dev` 带 `--test-scheduled`，访问 `/__scheduled?cron=0+19+*+*+*` 可手跑定时清理。
+- 命令输出留存不逐行改库清理：在设置里记清理水位 `execOutput.lastPrune.through`，列表把更早的 `saved`/`truncated` 换算为 `expired`。本地 R2 可用 `npx wrangler r2 object get|put|delete cf-ssh-gateway-audit/<key> --local` 直接读写，与 `npm run dev` 共享状态。
+- 测试 sshd 以 `--hostname cfssh-target` 启动，该主机名仅容器内可解析，须经 `127.0.0.1:2222` 跳板连；容器内 `nopw` 免密 sudo、`tester` 需密码、`su` 切 `admin2`。暂未实现 SOCKS 代理。
 
 ## 常见坑
 
-- `wrangler dev` 静态资源 ETag 偶发不更新，浏览器拿旧 304 强刷也没用，直接重启 dev server。
-- `test/e2e-ui.mjs` 末尾有清理段，新用例写在 `// ---------- 清理 ----------` 之前。
-- 加了新迁移先跑 `npm run db:migrate:local`。
-- `wrangler dev` / `deploy` 会先跑 `scripts/vendor.mjs` 复制 xterm.js 到 `public/vendor/`（不进仓库）。
+- `wrangler dev` 静态资源 ETag 偶发卡旧 304，新加静态文件也会 404，直接重启 dev server。
+- `test/e2e-ui.mjs` 末尾有清理段，新增用例写在 `// ---------- 清理 ----------` 之前。
+- 加了 D1 迁移先跑 `npm run db:migrate:local`。
+- `wrangler dev` / `deploy` 会自动先跑 `scripts/vendor.mjs`（生成不入库的 `public/vendor/`）再跑 `scripts/patch-ssh2.mjs`。
+- 发行版图标在 `public/app/os-icons.js`，取自 Simple Icons（CC0-1.0）单色 path；新增发行版时从同版本取 SVG path 并在 `ALIASES` 映射 `os-release` 的 `ID`。

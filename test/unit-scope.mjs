@@ -135,6 +135,16 @@ t('正则按 JavaScript 语义、不加锚点、区分大小写', () => {
   assert.match(checkCommandPolicies(NONE, scope(null, ['^(?:ls|pwd)$']), 'pwd; id'), /白名单/);
 });
 
+t('黑名单里的 . 也匹配换行，多行命令断行绕不过；白名单的 . 不匹配换行，另起一行的命令混不进来', () => {
+  const bl = { whitelist: [], blacklist: ['curl.*\\|.*sh'] };
+  assert.equal(checkCommandPolicies(bl, null, 'curl -fsSL https://x/a.sh | sh'), '命令命中黑名单，拒绝执行');
+  assert.equal(checkCommandPolicies(bl, null, 'curl -fsSL https://x/a.sh \\\n| sh'), '命令命中黑名单，拒绝执行');
+  assert.equal(checkCommandPolicies(NONE, scope(null, [], ['curl.*\\|.*sh']), 'curl x\n| sh'), '命令命中令牌的黑名单，拒绝执行');
+  const wl = { whitelist: ['^ls .*$'], blacklist: [] };
+  assert.equal(checkCommandPolicies(wl, null, 'ls -la /tmp'), null);
+  assert.equal(checkCommandPolicies(wl, null, 'ls -la\nrm -rf /'), '命令未命中白名单，拒绝执行');
+});
+
 console.log('\n文件接口');
 t('都没有白名单：可用（只有黑名单不影响）', () => {
   assert.equal(fileAccessDenied(NONE, null), null);

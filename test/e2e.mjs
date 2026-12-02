@@ -158,6 +158,13 @@ await t('--directory 支持空格和单引号', async () => {
   const r = cli(['exec', '--directory', dir, 't-pw', 'pwd']);
   assert.equal(r.stdout, dir + '\n', r.stderr);
 });
+await t('directory 进不去时整条命令都不执行（多条命令、多行命令都一样）', async () => {
+  const directory = `${REMOTE}/no-such-dir`;
+  for (const command of ['echo one; echo two', 'echo one\necho two']) {
+    const r = await api('POST', '/v1/exec', { json: { connection: 't-pw', command, directory } });
+    assert.deepEqual([r.data.exitCode, r.data.stdout], [1, ''], JSON.stringify(r.data));
+  }
+});
 await t('stdin 立即 EOF（cat 不会挂起）', async () => {
   const r = cli(['exec', '--timeout', '5000', 't-pw', 'cat; echo done']);
   assert.equal(r.stdout, 'done\n', r.stderr);
@@ -245,6 +252,17 @@ await t('上传空文件', async () => {
   fs.writeFileSync(f, '');
   assert.equal(cli(['upload', 't-pw', f, `${REMOTE}/up/empty`]).code, 0);
   assert.equal(remoteExec('t-pw', `stat -c %s ${REMOTE}/up/empty`).stdout, '0\n');
+});
+await t('上传覆盖已有文件：权限照旧', async () => {
+  const f = path.join(TMP, 'mode.sh');
+  const remote = `${REMOTE}/up/mode.sh`;
+  fs.writeFileSync(f, '#!/bin/sh\necho v1\n');
+  assert.equal(cli(['upload', 't-pw', f, remote]).code, 0);
+  assert.equal(remoteExec('t-pw', `chmod 750 ${remote} && stat -c %a ${remote}`).stdout, '750\n');
+  fs.writeFileSync(f, '#!/bin/sh\necho v2\n');
+  assert.equal(cli(['upload', 't-pw', f, remote]).code, 0);
+  assert.equal(remoteExec('t-pw', `stat -c %a ${remote}; ${remote}`).stdout, '750\nv2\n');
+  assert.equal(remoteExec('t-pw', `ls -a ${REMOTE}/up | grep -c cfssh || true`).stdout.trim(), '0');
 });
 await t('远端目录不存在时报错', async () => {
   const r = cli(['upload', 't-pw', path.join(TMP, 'empty'), `${REMOTE}/nope/x`]);
@@ -345,9 +363,20 @@ await t('通知返回 202，GET 返回 405', async () => {
   assert.equal((await mcp({ jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
   assert.equal((await fetch(U + '/mcp', { headers: { Authorization: `Bearer ${client.token}` } })).status, 405);
 });
-await t('tools/list 有 5 个工具', async () => {
+await t('tools/list 有 10 个工具', async () => {
   const r = await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  assert.deepEqual(r.data.result.tools.map((x) => x.name).sort(), ['ssh_exec', 'ssh_list_connections', 'ssh_read_file', 'ssh_trust_host', 'ssh_write_file']);
+  assert.deepEqual(r.data.result.tools.map((x) => x.name).sort(), [
+    'ssh_exec',
+    'ssh_job_poll',
+    'ssh_job_start',
+    'ssh_job_stop',
+    'ssh_list_connections',
+    'ssh_read_file',
+    'ssh_run_end',
+    'ssh_run_start',
+    'ssh_trust_host',
+    'ssh_write_file',
+  ]);
 });
 await t('ssh_exec / 非零退出标记 isError', async () => {
   const r = await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'ssh_exec', arguments: { connection: 't-ed', command: 'echo mcp; exit 2' } } });
@@ -361,8 +390,42 @@ await t('ssh_write_file 不覆盖已有文件，overwrite=true 才覆盖；ssh_r
   const again = await call('ssh_write_file', { connection: 't-pw', path: p, content: 'v2' });
   assert.equal(again.data.result.isError, true);
   assert.match(again.data.result.content[0].text, /已存在/);
+  assert.equal(remoteExec('t-pw', `chmod 664 ${p}`).exitCode, 0);
   assert.equal((await call('ssh_write_file', { connection: 't-pw', path: p, content: 'v2', overwrite: true })).data.result.isError, false);
   assert.equal((await call('ssh_read_file', { connection: 't-pw', path: p })).data.result.content[0].text, 'v2');
+  assert.equal(remoteExec('t-pw', `stat -c %a ${p}`).stdout, '664\n', '覆盖后权限照旧');
+});
+await t('ssh_read_file 单独一段给出 sha256；ssh_write_file 带 expectSha256 只覆盖这个版本，被别人改过就拒绝、原样不动；写完返回新的 sha256', async () => {
+  const p = `${REMOTE}/up/mcp-ver.txt`;
+  const call = (name, args) => mcp({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name, arguments: args } });
+  const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
+  const read = async () => (await call('ssh_read_file', { connection: 't-pw', path: p })).data.result.content.map((c) => c.text);
+  assert.equal((await call('ssh_write_file', { connection: 't-pw', path: p, content: 'v1' })).data.result.isError, false);
+  assert.deepEqual(await read(), ['v1', `sha256: ${sha('v1')}`]);
+  // 读完之后别人改了：带着旧版本写回去被拒绝，报错里是现在的版本，文件不动
+  assert.equal((await api('POST', '/v1/exec', { json: { connection: 't-pw', command: `printf other > ${p}` } })).status, 200);
+  const stale = await call('ssh_write_file', { connection: 't-pw', path: p, content: 'v2', expectSha256: sha('v1') });
+  assert.equal(stale.data.result.isError, true);
+  assert.match(stale.data.result.content[0].text, /^错误 409: 远端文件已经被改过/);
+  assert.ok(stale.data.result.content[0].text.includes(sha('other')));
+  assert.deepEqual(await read(), ['other', `sha256: ${sha('other')}`]);
+  // 版本对得上就覆盖，不用 overwrite；大写也认
+  const good = await call('ssh_write_file', { connection: 't-pw', path: p, content: 'v2', expectSha256: sha('other').toUpperCase() });
+  assert.equal(good.data.result.isError, false, JSON.stringify(good.data));
+  assert.equal(good.data.result.content[0].text, `已写入 ${p}（2 字节，覆盖了原文件）\nsha256: ${sha('v2')}`);
+  assert.equal((await read())[0], 'v2');
+  // 目标不在了、格式不对
+  const gone = await call('ssh_write_file', { connection: 't-pw', path: `${p}.none`, content: 'x', expectSha256: sha('v2') });
+  assert.match(gone.data.result.content[0].text, /^错误 409: 远端文件不存在了/);
+  const bad = await call('ssh_write_file', { connection: 't-pw', path: p, content: 'x', expectSha256: 'abc' });
+  assert.equal(bad.data.result.isError, true);
+  assert.match(bad.data.result.content[0].text, /expectSha256/);
+  // 审计里写着要覆盖的版本
+  const rows = (await api('GET', `/v1/admin/audit?limit=10&action=write-file&q=${encodeURIComponent('mcp-ver.txt')}`)).data;
+  assert.equal(rows[0].detail, `${p}.none (1 bytes, if sha256=${sha('v2').slice(0, 12)}…)`);
+  assert.equal(rows[0].outcome.startsWith('error 409: 远端文件不存在了'), true);
+  assert.equal(rows[1].detail, `${p} (2 bytes, if sha256=${sha('other').slice(0, 12)}…)`);
+  assert.equal(rows[1].outcome, 'overwritten');
 });
 await t('MCP 未知工具与参数错误', async () => {
   const r = await mcp({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'nope', arguments: {} } });
@@ -1287,6 +1350,669 @@ await t('导出登记：先写 audit.export（started，detail 是筛选条件�
   assert.equal((await api('POST', '/v1/admin/audit/export', { token: client.token, json: { format: 'csv' } })).status, 403);
 });
 d1(`DELETE FROM audit WHERE connection = '${aq}'`);
+
+console.log('\n任务');
+const runToks = [];
+const runTok = async (name, body = {}) => {
+  const r = await api('POST', '/v1/admin/tokens', { json: { name: `${name}-${RUN}`, ...body } });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  runToks.push(r.data);
+  return r.data;
+};
+const openRunAs = (token, connection, purpose) => api('POST', '/v1/runs', { token, json: { connection, purpose } });
+const runRow = async (id) => (await api('GET', `/v1/admin/audit?limit=100&action=run`)).data.find((x) => x.id === id);
+const mcpJson = (r) => JSON.parse(r.data.result.content[0].text);
+await t('开任务、挂步骤、结束：步骤不出现在顶层，任务行带汇总和命令；开、结束不占次数，每一步照常计次', async () => {
+  const tok = await runTok('run-a', { maxUses: 10 });
+  const st = await openRunAs(tok.token, 't-pw', '  升级\n  nginx\t到 1.27 ');
+  assert.equal(st.status, 201, JSON.stringify(st.data));
+  assert.deepEqual([st.data.idleTimeoutMs, st.data.maxDurationMs, st.data.maxSteps], [15 * 60_000, 4 * 3_600_000, 500]);
+  const run = st.data.run;
+  const ex = (command, connection = 't-pw', token = tok.token) => api('POST', '/v1/exec', { token, json: { connection, command, run } });
+  assert.equal((await ex('echo step-one')).data.stdout, 'step-one\n');
+  assert.equal((await ex('exit 3')).data.exitCode, 3);
+  assert.equal((await ex('rm -f /tmp/nothing')).status, 403, '黑名单拦下也挂在任务里');
+  // 换机器 409，别的身份 404；这两次都不挂进任务、不占次数
+  const other = await ex('echo no', 't-ed');
+  assert.equal(other.status, 409);
+  assert.equal(other.data.error, '任务是在 t-pw 上开的，不能用在 t-ed 上');
+  const stranger = await ex('echo no', 't-pw', client.token);
+  assert.equal(stranger.status, 404);
+  assert.equal(stranger.data.error, '任务不存在，或者不是这个身份开的');
+  assert.equal((await api('POST', '/v1/exec', { token: tok.token, json: { connection: 't-pw', command: 'echo x', run: 'abc' } })).status, 400);
+
+  let row = await runRow(run);
+  assert.equal(row.outcome, 'started');
+  assert.equal(row.detail, '升级 nginx 到 1.27');
+  assert.equal(row.actor, `run-a-${RUN}`);
+  assert.deepEqual(row.run.steps, 3);
+  assert.deepEqual(row.commands.map((c) => [c.action, c.detail]), [
+    ['exec', 'echo step-one'],
+    ['exec', 'exit 3'],
+    ['exec', 'rm -f /tmp/nothing'],
+  ]);
+
+  const end = await api('POST', '/v1/runs/end', { token: tok.token, json: { run } });
+  assert.equal(end.status, 200, JSON.stringify(end.data));
+  assert.deepEqual([end.data.run, end.data.steps, end.data.failed, end.data.denied, end.data.reason], [run, 3, 1, 1, 'end']);
+  assert.ok(end.data.durationMs >= 0);
+  // 再结束一次原样返回，别人结束不了
+  assert.deepEqual((await api('POST', '/v1/runs/end', { token: tok.token, json: { run } })).data, end.data);
+  assert.equal((await api('POST', '/v1/runs/end', { token: client.token, json: { run } })).status, 404);
+  assert.equal((await api('POST', '/v1/runs/end', { token: tok.token, json: { run: 0 } })).status, 400);
+  const after = await ex('echo late');
+  assert.equal(after.status, 409);
+  assert.equal(after.data.error, '任务已经结束，请重新开一个');
+
+  row = await runRow(run);
+  assert.equal(row.outcome, 'steps=3 failed=1 denied=1');
+  assert.deepEqual([row.run.steps, row.run.failed, row.run.denied], [3, 1, 1]);
+  assert.equal((await api('GET', '/v1/admin/tokens')).data.find((x) => x.id === tok.id).useCount, 3);
+  // 步骤不出现在顶层：这个身份的顶层只有任务和两次被拒的尝试
+  const top = (await api('GET', `/v1/admin/audit?limit=100&actor=run-a-${RUN}`)).data;
+  assert.deepEqual(top.map((x) => [x.action, x.connection]).sort(), [
+    ['exec', 't-ed'],
+    ['exec', 't-pw'],
+    ['run', 't-pw'],
+  ]);
+  assert.match(top.find((x) => x.connection === 't-ed').outcome, /^error 409: /);
+  // 子记录按 parent 能取全
+  assert.deepEqual((await api('GET', `/v1/admin/audit?parent=${run}&limit=100`)).data.map((x) => x.detail), ['echo step-one', 'exit 3', 'rm -f /tmp/nothing']);
+});
+await t('筛选：关键字、动作、失败都能找到里面有一步符合的任务；只被拒绝的任务算被拒绝', async () => {
+  const tok = await runTok('run-f');
+  const who = `run-f-${RUN}`;
+  const q = async (qs) => {
+    const res = await api('GET', `/v1/admin/audit?limit=100&count=1&actor=${who}&${qs}`, { raw: true });
+    const rows = await res.json();
+    return { ids: rows.map((x) => x.id), total: res.headers.get('X-Total-Count'), outcomes: res.headers.get('X-Total-Outcomes') };
+  };
+  const a = (await openRunAs(tok.token, 't-pw', '只被拒绝')).data.run;
+  assert.equal((await api('POST', '/v1/exec', { token: tok.token, json: { connection: 't-pw', command: `rm needle-${RUN}`, run: a } })).status, 403);
+  await api('POST', '/v1/runs/end', { token: tok.token, json: { run: a } });
+  const b = (await openRunAs(tok.token, 't-ed', '全部成功')).data.run;
+  assert.equal((await api('POST', '/v1/exec', { token: tok.token, json: { connection: 't-ed', command: 'echo fine', run: b } })).data.exitCode, 0);
+  await api('POST', '/v1/runs/end', { token: tok.token, json: { run: b } });
+  const c = (await openRunAs(tok.token, 't-ed', '还没结束')).data.run;
+
+  assert.deepEqual((await q(`q=needle-${RUN}`)).ids, [a]);
+  assert.deepEqual((await q('action=exec')).ids, [b, a]);
+  assert.deepEqual((await q('action=run')).ids, [c, b, a]);
+  assert.deepEqual((await q('outcome=failure')).ids, [a]);
+  assert.deepEqual((await q('outcome=running')).ids, [c]);
+  const all = await q('');
+  assert.equal(all.total, '3');
+  assert.equal(all.outcomes, 'success=1,failure=0,denied=1,running=1');
+  await api('POST', '/v1/runs/end', { token: tok.token, json: { run: c } });
+});
+await t('开任务的检查：机器不存在 404、令牌范围外 403、次数用完 403；开新任务时收尾这台机器上过期的任务', async () => {
+  const scoped = await runTok('run-s', { connections: ['t-ed'] });
+  assert.equal((await openRunAs(scoped.token, 'nope-machine', 'x')).status, 403);
+  assert.equal((await openRunAs(scoped.token, 't-pw', 'x')).status, 403);
+  assert.equal((await openRunAs(admin.token, `nope-${RUN}`, 'x')).status, 404);
+  const one = await runTok('run-1', { maxUses: 1 });
+  assert.equal((await execAs(one.token, 'echo only')).data.stdout, 'only\n');
+  const ex = await openRunAs(one.token, 't-ed', 'x');
+  assert.equal(ex.status, 403);
+  assert.match(ex.data.error, /次数/);
+  // 25 分钟前开的、最后一步在 20 分钟前：已经空闲超时
+  const who = `run-s-${RUN}`;
+  const ts = Date.now() - 25 * 60_000;
+  d1(
+    `INSERT INTO audit (ts, actor, action, connection, detail, outcome) VALUES (${ts}, '${who}', 'run', 't-ed', 'old', 'started');
+     INSERT INTO audit (ts, actor, action, connection, detail, outcome, duration_ms, parent_id)
+       SELECT ${ts + 5 * 60_000}, actor, 'exec', connection, 'echo old', 'exit=0', 1500, id FROM audit WHERE actor = '${who}' AND action = 'run' AND ts = ${ts};`,
+  );
+  const old = d1(`SELECT id FROM audit WHERE actor = '${who}' AND action = 'run' AND ts = ${ts}`)[0].id;
+  // 令牌的签发时间挪到这个任务之前：比令牌还早开的任务不认（见本用例最后）
+  d1(`UPDATE api_tokens SET created_at = ${ts - 60_000} WHERE name = '${who}'`);
+  const late = await api('POST', '/v1/exec', { token: scoped.token, json: { connection: 't-ed', command: 'echo x', run: old } });
+  assert.equal(late.status, 409);
+  assert.equal(late.data.error, '任务空闲超过 15 分钟，已经结束，请重新开一个');
+  assert.equal((await openRunAs(scoped.token, 't-ed', 'new')).status, 201);
+  const [o] = d1(`SELECT outcome, duration_ms FROM audit WHERE id = ${old}`);
+  assert.deepEqual([o.outcome, o.duration_ms], ['steps=1 failed=0 denied=0 idle', 5 * 60_000 + 1500]);
+  // 比令牌签发得还早的任务：是吊销前同名令牌开的，当它不存在
+  d1(`INSERT INTO audit (ts, actor, action, connection, detail, outcome) VALUES (${ts - 120_000}, '${who}', 'run', 't-ed', 'older', 'started')`);
+  const older = d1(`SELECT id FROM audit WHERE actor = '${who}' AND action = 'run' AND ts = ${ts - 120_000}`)[0].id;
+  const stale = await api('POST', '/v1/exec', { token: scoped.token, json: { connection: 't-ed', command: 'echo x', run: older } });
+  assert.equal(stale.status, 404, JSON.stringify(stale.data));
+});
+await t('列审计时收尾过了总时长的任务；结束时按到期原因记', async () => {
+  const who = `run-x-${RUN}`;
+  const ts = Date.now() - 5 * 3_600_000;
+  d1(
+    `INSERT INTO audit (ts, actor, action, connection, detail, outcome) VALUES (${ts}, '${who}', 'run', 't-ed', 'long', 'started');
+     INSERT INTO audit (ts, actor, action, connection, detail, outcome, parent_id)
+       SELECT ${Date.now() - 60_000}, actor, 'exec', connection, 'echo busy', 'exit=1', id FROM audit WHERE actor = '${who}' AND action = 'run';`,
+  );
+  const rows = (await api('GET', `/v1/admin/audit?limit=10&actor=${who}`)).data;
+  assert.equal(rows.length, 1);
+  assert.deepEqual([rows[0].outcome, rows[0].duration_ms], ['steps=1 failed=1 denied=0 expired', 4 * 3_600_000]);
+  assert.equal(d1(`SELECT outcome FROM audit WHERE id = ${rows[0].id}`)[0].outcome, 'steps=1 failed=1 denied=0 expired');
+});
+await t('MCP：ssh_run_start / ssh_run_end，runId 挂 ssh_exec、ssh_write_file、ssh_read_file；和同名令牌的普通调用不是一个身份', async () => {
+  const tok = await runTok('run-m', { maxUses: 10 });
+  const st = await mcpAs(tok.token, 'ssh_run_start', { connection: 't-ed', purpose: 'mcp 任务' });
+  assert.equal(st.data.result.isError, false, JSON.stringify(st.data));
+  const runId = mcpJson(st).runId;
+  const f = `${REMOTE}/run-mcp.txt`;
+  assert.equal(mcpJson(await mcpAs(tok.token, 'ssh_exec', { connection: 't-ed', command: 'echo m1', runId })).stdout, 'm1\n');
+  assert.equal((await mcpAs(tok.token, 'ssh_write_file', { connection: 't-ed', path: f, content: 'mcp-run', runId })).data.result.isError, false);
+  assert.equal((await mcpAs(tok.token, 'ssh_read_file', { connection: 't-ed', path: f, runId })).data.result.content[0].text, 'mcp-run');
+  const plain = await api('POST', '/v1/exec', { token: tok.token, json: { connection: 't-ed', command: 'echo no', run: runId } });
+  assert.equal(plain.status, 404, '普通调用和 MCP 调用是两个身份');
+  const bad = await mcpAs(tok.token, 'ssh_exec', { connection: 't-pw', command: 'echo no', runId });
+  assert.equal(bad.data.result.isError, true);
+  assert.match(bad.data.result.content[0].text, /t-ed 上开的/);
+  const end = mcpJson(await mcpAs(tok.token, 'ssh_run_end', { runId }));
+  assert.equal(end.runId, runId);
+  assert.equal(end.reason, 'end');
+  assert.equal(end.failed, 0);
+  const row = await runRow(runId);
+  assert.equal(row.actor, `run-m-${RUN}/mcp`);
+  assert.equal(row.run.steps, end.steps);
+  assert.ok(end.steps >= 3, JSON.stringify(row.commands.map((c) => c.action)));
+  assert.deepEqual(row.commands[0].detail, 'echo m1');
+  const tools = (await api('POST', '/mcp', { token: tok.token, json: { jsonrpc: '2.0', id: 1, method: 'tools/list' } })).data.result.tools;
+  assert.ok(tools.some((x) => x.name === 'ssh_run_start') && tools.some((x) => x.name === 'ssh_run_end'));
+});
+await t('CLI：run start / --run 上传、执行、下载 / run end；上传完成那条挂上但不算一步', async () => {
+  const st = cli(['run', 'start', 't-pw', 'CLI', '任务']);
+  assert.equal(st.code, 0, st.stderr);
+  const run = JSON.parse(st.stdout).run;
+  const f = path.join(TMP, 'run-up.txt');
+  fs.writeFileSync(f, 'run-upload\n');
+  const up = cli(['upload', '--run', String(run), 't-pw', f, `${REMOTE}/run-up.txt`]);
+  assert.equal(up.code, 0, up.stderr);
+  assert.equal(JSON.parse(cli(['exec', '--json', '--run', String(run), 't-pw', `cat ${REMOTE}/run-up.txt`]).stdout).stdout, 'run-upload\n');
+  const dst = path.join(TMP, 'run-down.txt');
+  const down = cli(['download', '--run', String(run), 't-pw', `${REMOTE}/run-up.txt`, dst]);
+  assert.equal(down.code, 0, down.stderr);
+  assert.equal(fs.readFileSync(dst, 'utf8'), 'run-upload\n');
+  const wrong = cli(['exec', '--run', String(run), 't-ed', 'echo no']);
+  assert.equal(wrong.code, 1);
+  assert.match(wrong.stderr, /t-pw 上开的/);
+  assert.match(cli(['exec', '--run', 'x', 't-pw', 'echo no']).stderr, /任务 id 必须是/);
+  const end = cli(['run', 'end', String(run)]);
+  assert.equal(end.code, 0, end.stderr);
+  const sum = JSON.parse(end.stdout);
+  const row = await runRow(run);
+  assert.equal(row.detail, 'CLI 任务');
+  const acts = row.commands.map((c) => c.action);
+  assert.ok(acts.includes('upload.prepare') && acts.includes('upload') && acts.includes('exec') && acts.includes('download'), acts.join());
+  assert.equal(sum.steps, acts.filter((a) => a !== 'upload').length, acts.join());
+  assert.deepEqual([sum.failed, sum.denied], [0, 0]);
+});
+await t('任务的输出：管理身份按步直接取，不记审计；只认挂在这个任务下面的命令，单独执行的命令取不到', async () => {
+  const cur = (await api('GET', '/v1/admin/settings')).data;
+  if (!cur.archiveBucket) {
+    console.log('  - 没配 ARCHIVE 存储桶，跳过');
+    return;
+  }
+  const ok = (r) => assert.equal(r.status, 200, JSON.stringify(r.data));
+  ok(await api('PATCH', '/v1/admin/settings', { json: { execOutput: true } }));
+  try {
+    const tok = await runTok('run-o');
+    // 输出在命令返回之后才存，等标记写上
+    const waitSaved = async (qs) => {
+      let rows = [];
+      for (let i = 0; i < 100; i++) {
+        rows = (await api('GET', `/v1/admin/audit?${qs}`)).data;
+        if (rows.every((k) => k.exec_output)) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return rows;
+    };
+    const runIn = async (purpose, commands) => {
+      const run = (await openRunAs(tok.token, 't-pw', purpose)).data.run;
+      for (const command of commands) ok(await api('POST', '/v1/exec', { token: tok.token, json: { connection: 't-pw', command, run } }));
+      await api('POST', '/v1/runs/end', { token: tok.token, json: { run } });
+      return { run, kids: await waitSaved(`parent=${run}&limit=10`) };
+    };
+    const a = await runIn('看输出', [`echo out-${RUN}; echo err-${RUN} >&2`, 'true']);
+    assert.deepEqual(a.kids.map((k) => k.exec_output), ['saved', 'empty']);
+    const step = (run, id, opts) => api('GET', `/v1/admin/audit/run-output?${new URLSearchParams({ run, id })}`, opts);
+    const top = async () => (await api('GET', '/v1/admin/audit?limit=1')).data[0]?.id ?? 0;
+    const before = await top();
+
+    assert.equal((await step(a.run, a.kids[0].id, { token: tok.token })).status, 403, '令牌不能看');
+    for (let i = 0; i < 2; i++) {
+      const s = await step(a.run, a.kids[0].id);
+      ok(s);
+      assert.deepEqual([s.data.stdout.text, s.data.stderr.text, s.data.exitCode], [`out-${RUN}\n`, `err-${RUN}\n`, 0]);
+    }
+    assert.equal(await top(), before, '取任务的输出不记审计');
+
+    // 没存输出的步骤、别的任务的步骤、对不上的任务 id：404；参数不对 400
+    assert.equal((await step(a.run, a.kids[1].id)).status, 404);
+    const b = await runIn('别的任务', [`echo other-${RUN}`]);
+    assert.equal((await step(a.run, b.kids[0].id)).status, 404);
+    ok(await step(b.run, b.kids[0].id));
+    assert.equal((await step(a.kids[0].id, a.kids[0].id)).status, 404);
+    assert.equal((await api('GET', `/v1/admin/audit/run-output?run=x&id=${a.kids[0].id}`)).status, 400);
+    // 单独执行的命令只能走 exec-output（每看一次记一条），不能借这个接口不记审计地看
+    ok(await api('POST', '/v1/exec', { token: tok.token, json: { connection: 't-pw', command: `echo solo-${RUN}` } }));
+    const [solo] = await waitSaved(`q=${encodeURIComponent(`solo-${RUN}`)}&action=exec&limit=1`);
+    assert.equal(solo.exec_output, 'saved');
+    assert.equal((await step(solo.id, solo.id)).status, 404);
+    assert.equal((await step(a.run, solo.id)).status, 404);
+  } finally {
+    await api('PATCH', '/v1/admin/settings', { json: { execOutput: cur.execOutput } });
+  }
+});
+console.log('\n后台命令');
+const startJob = (token, json) => api('POST', '/v1/jobs', { token, json: { connection: 't-pw', ...json } });
+const pollJob = (token, json) => api('POST', '/v1/jobs/poll', { token, json: { connection: 't-pw', ...json } });
+const stopJob = (token, json) => api('POST', '/v1/jobs/stop', { token, json: { connection: 't-pw', ...json } });
+/** 一直取到命令结束、输出取完，返回拼起来的输出和最后一次的结果 */
+const drainJob = async (token, job, connection = 't-pw') => {
+  let so = 0;
+  let se = 0;
+  let stdout = '';
+  let stderr = '';
+  let skipped = 0;
+  for (let i = 0; i < 200; i++) {
+    const r = await pollJob(token, { connection, job, stdoutOffset: so, stderrOffset: se, waitMs: 5000 });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    stdout += r.data.stdout;
+    stderr += r.data.stderr;
+    skipped += r.data.stdoutSkipped + r.data.stderrSkipped;
+    so = r.data.stdoutOffset;
+    se = r.data.stderrOffset;
+    if (r.data.state !== 'running' && !r.data.more) return { last: r.data, stdout, stderr, skipped };
+  }
+  assert.fail('后台命令一直没结束');
+};
+/** 远端还有没有这条命令的进程（命令里带一个不会撞车的数字） */
+const remoteHas = async (pattern) => {
+  const r = await api('POST', '/v1/exec', { json: { connection: 't-pw', command: `ps -eo args | grep -c '${pattern}' || true` } });
+  return Number(r.data.stdout.trim());
+};
+await t('开后台命令马上返回 id；按偏移一段段取输出，等到有新输出才返回；结束后有退出码；审计和 exec 一样，结果在结束时补上；只开那一下计次', async () => {
+  const tok = await runTok('job-a', { maxUses: 5 });
+  const cmd = `for i in 1 2 3; do echo job-$i; sleep 1; done; echo oops >&2; exit 4`;
+  const t0 = Date.now();
+  const st = await startJob(tok.token, { command: cmd });
+  assert.equal(st.status, 201, JSON.stringify(st.data));
+  assert.ok(Date.now() - t0 < 2500, '不等命令跑完');
+  assert.match(st.data.job, /^[0-9a-f]{24}$/);
+  assert.equal(st.data.timeoutMs, 30 * 60_000);
+  const job = st.data.job;
+  // 开着的时候审计是 started
+  let [row] = (await api('GET', `/v1/admin/audit?limit=1&action=exec&q=${encodeURIComponent('job-$i')}`)).data;
+  assert.deepEqual([row.actor, row.detail, row.outcome], [`job-a-${RUN}`, cmd, 'started']);
+  // 第一段马上有；没有新输出时等到有了再返回
+  const p1 = await pollJob(tok.token, { job, waitMs: 5000 });
+  assert.equal(p1.status, 200, JSON.stringify(p1.data));
+  assert.equal(p1.data.state, 'running');
+  assert.ok(p1.data.stdout.startsWith('job-1\n'), JSON.stringify(p1.data));
+  const t1 = Date.now();
+  const p2 = await pollJob(tok.token, { job, stdoutOffset: p1.data.stdoutOffset, waitMs: 5000 });
+  assert.ok(Date.now() - t1 > 300, '没有新输出时等着');
+  assert.match(p2.data.stdout, /^job-\d\n/);
+  // 从头取到结束（结束后结果还留着，从 0 开始取得到全部）
+  const d = await drainJob(tok.token, job);
+  assert.equal(d.stdout, 'job-1\njob-2\njob-3\n');
+  assert.ok(d.stdout.startsWith(p1.data.stdout + p2.data.stdout));
+  assert.equal(d.stderr, 'oops\n');
+  assert.deepEqual([d.last.state, d.last.exitCode, d.last.stdoutTotal, d.last.stderrTotal, d.skipped], ['exited', 4, 18, 5, 0]);
+  assert.ok(d.last.durationMs >= 3000, String(d.last.durationMs));
+  // 从头再取一遍照样能取（结束后结果留 10 分钟）
+  const again = await pollJob(tok.token, { job });
+  assert.deepEqual([again.data.stdout, again.data.stderr, again.data.more], ['job-1\njob-2\njob-3\n', 'oops\n', false]);
+  [row] = (await api('GET', `/v1/admin/audit?limit=1&action=exec&q=${encodeURIComponent('job-$i')}`)).data;
+  for (let i = 0; i < 50 && row.outcome === 'started'; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    [row] = (await api('GET', `/v1/admin/audit?limit=1&action=exec&q=${encodeURIComponent('job-$i')}`)).data;
+  }
+  assert.equal(row.outcome, 'exit=4');
+  assert.ok(row.duration_ms >= 3000, String(row.duration_ms));
+  // 开命令算一次，取输出不算
+  assert.equal((await api('GET', '/v1/admin/tokens')).data.find((x) => x.id === tok.id).useCount, 1);
+});
+await t('后台命令：别的身份取不到、停不了（404）；参数不对 400；机器名单、令牌范围照查，被拒的记失败审计', async () => {
+  const tok = await runTok('job-b');
+  const st = await startJob(tok.token, { command: 'sleep 4321; echo never' });
+  assert.equal(st.status, 201, JSON.stringify(st.data));
+  const job = st.data.job;
+  try {
+    assert.equal((await pollJob(client.token, { job })).status, 404);
+    assert.equal((await stopJob(client.token, { job })).status, 404);
+    assert.equal((await pollJob(undefined, { job })).status, 404, '管理身份也不行：只认开命令的身份');
+    assert.equal((await pollJob(tok.token, { job, connection: 't-ed' })).status, 404, '换了机器找不到');
+    assert.equal((await pollJob(tok.token, { job: 'abc' })).status, 400);
+    assert.equal((await pollJob(tok.token, { job, waitMs: 25_001 })).status, 400);
+    assert.equal((await pollJob(tok.token, { job, stdoutOffset: -1 })).status, 400);
+    assert.equal((await startJob(tok.token, { command: 'true', timeoutMs: 4 * 3_600_000 + 1 })).status, 400);
+  } finally {
+    await stopJob(tok.token, { job });
+  }
+  const wl = await startJob(tok.token, { connection: 't-wl', command: `rm -f /tmp/job-wl-${RUN}` });
+  assert.equal(wl.status, 403, JSON.stringify(wl.data));
+  const [row] = (await api('GET', `/v1/admin/audit?limit=1&action=exec&q=${encodeURIComponent(`job-wl-${RUN}`)}`)).data;
+  assert.match(row.outcome, /^error 403: /);
+  const narrow = await runTok('job-c', { connections: ['t-ed'] });
+  assert.equal((await startJob(narrow.token, { command: 'echo no' })).status, 403);
+});
+await t('停掉后台命令：远端进程真的没了，审计记 stopped；再停一次原样返回；超时也一样杀掉进程（exec 的超时同样）', async () => {
+  const tok = await runTok('job-s');
+  const st = await startJob(tok.token, { command: 'echo before; sleep 4322; echo never' });
+  const job = st.data.job;
+  await pollJob(tok.token, { job, waitMs: 3000 });
+  // sh 和 sleep 两个进程的命令行里都有它
+  assert.ok((await remoteHas('[s]leep 4322')) >= 1);
+  const stop = await stopJob(tok.token, { job });
+  assert.equal(stop.status, 200, JSON.stringify(stop.data));
+  assert.deepEqual([stop.data.state, stop.data.stopped, stop.data.exitCode], ['stopped', true, null]);
+  assert.ok(stop.data.durationMs < 4000, `停得快：${stop.data.durationMs}ms`);
+  assert.equal(await remoteHas('[s]leep 4322'), 0, '远端进程被杀掉了');
+  const again = await stopJob(tok.token, { job });
+  assert.deepEqual([again.data.state, again.data.stopped], ['stopped', false]);
+  assert.equal((await pollJob(tok.token, { job })).data.stdout, 'before\n');
+  const [row] = (await api('GET', `/v1/admin/audit?limit=1&action=exec&q=${encodeURIComponent('sleep 4322')}`)).data;
+  assert.equal(row.outcome, 'stopped');
+  // 后台命令超时：杀掉进程，结果 timeout
+  const to = await startJob(tok.token, { command: 'sleep 4323', timeoutMs: 1000 });
+  const d = await drainJob(tok.token, to.data.job);
+  assert.equal(d.last.state, 'timeout');
+  assert.equal(await remoteHas('[s]leep 4323'), 0);
+  // exec 超时同样杀掉（不分配 PTY 时 stdin 一开始就关了，以前 KILL 发不出去）
+  const ex = await api('POST', '/v1/exec', { token: tok.token, json: { connection: 't-pw', command: 'sleep 4324', timeoutMs: 1000 } });
+  assert.equal(ex.data.timedOut, true);
+  assert.equal(await remoteHas('[s]leep 4324'), 0);
+});
+await t('后台命令输出很多：每路只留最近 1 MiB，一次最多取 128 KiB，跳过的字节数和取到的加起来等于总数；一台机器最多同时 4 条', async () => {
+  const tok = await runTok('job-l');
+  const st = await startJob(tok.token, { command: "head -c 3000000 /dev/zero | tr '\\0' a" });
+  const d = await drainJob(tok.token, st.data.job);
+  assert.equal(d.last.stdoutTotal, 3_000_000);
+  assert.ok(d.skipped > 0 && d.skipped < 3_000_000 - 1024 * 1024 + 1, String(d.skipped));
+  assert.equal(d.stdout.length + d.skipped, 3_000_000);
+  assert.ok(/^a+$/.test(d.stdout));
+  const one = await pollJob(tok.token, { job: st.data.job });
+  assert.equal(one.data.stdout.length, 128 * 1024);
+  assert.equal(one.data.more, true);
+  const jobs = [];
+  try {
+    for (let i = 0; i < 4; i++) {
+      const r = await startJob(tok.token, { command: 'sleep 4325' });
+      assert.equal(r.status, 201, JSON.stringify(r.data));
+      jobs.push(r.data.job);
+    }
+    const fifth = await startJob(tok.token, { command: 'sleep 4325' });
+    assert.equal(fifth.status, 429, JSON.stringify(fifth.data));
+    assert.match(fifth.data.error, /已经有 4 条后台命令在跑/);
+    // 同时 exec 照常能用
+    assert.equal((await api('POST', '/v1/exec', { token: tok.token, json: { connection: 't-pw', command: 'echo still' } })).data.stdout, 'still\n');
+  } finally {
+    for (const job of jobs) await stopJob(tok.token, { job });
+  }
+  assert.equal(await remoteHas('[s]leep 4325'), 0);
+});
+await t('后台命令挂进任务；输出按设置留存；MCP 的 ssh_job_start / ssh_job_poll / ssh_job_stop 和 HTTP 不是一个身份', async () => {
+  const tok = await runTok('job-r');
+  const cur = (await api('GET', '/v1/admin/settings')).data;
+  if (cur.archiveBucket) await api('PATCH', '/v1/admin/settings', { json: { execOutput: true } });
+  try {
+    const run = (await openRunAs(tok.token, 't-pw', '后台命令')).data.run;
+    const st = await startJob(tok.token, { command: `echo in-run-${RUN}; exit 2`, run });
+    assert.equal(st.status, 201, JSON.stringify(st.data));
+    await drainJob(tok.token, st.data.job);
+    const end = await api('POST', '/v1/runs/end', { token: tok.token, json: { run } });
+    assert.deepEqual([end.data.steps, end.data.failed], [1, 1]);
+    let r = await runRow(run);
+    assert.deepEqual(r.commands.map((c) => [c.detail, c.outcome]), [[`echo in-run-${RUN}; exit 2`, 'exit=2']]);
+    if (cur.archiveBucket) {
+      // 输出和 exec 一样在结束后留存
+      for (let i = 0; i < 100 && !r.commands[0].exec_output; i++) {
+        await new Promise((res) => setTimeout(res, 100));
+        r = await runRow(run);
+      }
+      assert.equal(r.commands[0].exec_output, 'saved');
+      const out = await api('GET', `/v1/admin/audit/run-output?${new URLSearchParams({ run, id: r.commands[0].id })}`);
+      assert.deepEqual([out.data.stdout.text, out.data.exitCode], [`in-run-${RUN}\n`, 2]);
+    } else console.log('  - 没配 ARCHIVE 存储桶，跳过输出留存');
+  } finally {
+    if (cur.archiveBucket) await api('PATCH', '/v1/admin/settings', { json: { execOutput: cur.execOutput } });
+  }
+
+  const m = await mcpAs(tok.token, 'ssh_job_start', { connection: 't-pw', command: 'echo mcp-job; sleep 1; echo done' });
+  assert.equal(m.data.result.isError, false, JSON.stringify(m.data));
+  const jobId = mcpJson(m).jobId;
+  assert.equal((await pollJob(tok.token, { job: jobId })).status, 404, 'HTTP 和 MCP 是两个身份');
+  let out = '';
+  let so = 0;
+  let last;
+  for (let i = 0; i < 20; i++) {
+    const p = await mcpAs(tok.token, 'ssh_job_poll', { connection: 't-pw', jobId, stdoutOffset: so });
+    last = mcpJson(p);
+    out += last.stdout;
+    so = last.stdoutOffset;
+    if (last.state !== 'running') {
+      assert.equal(p.data.result.isError, false);
+      break;
+    }
+  }
+  assert.deepEqual([out, last.state, last.exitCode, last.jobId], ['mcp-job\ndone\n', 'exited', 0, jobId]);
+  const fail = await mcpAs(tok.token, 'ssh_job_start', { connection: 't-pw', command: 'exit 5' });
+  const fp = await mcpAs(tok.token, 'ssh_job_poll', { connection: 't-pw', jobId: mcpJson(fail).jobId, waitMs: 5000 });
+  assert.equal(mcpJson(fp).exitCode, 5);
+  assert.equal(fp.data.result.isError, true, '非零退出标 isError');
+  const sl = await mcpAs(tok.token, 'ssh_job_start', { connection: 't-pw', command: 'sleep 4326' });
+  const sp = await mcpAs(tok.token, 'ssh_job_stop', { connection: 't-pw', jobId: mcpJson(sl).jobId });
+  assert.deepEqual([mcpJson(sp).state, mcpJson(sp).stopped], ['stopped', true]);
+  const [row] = (await api('GET', `/v1/admin/audit?limit=1&action=exec&q=${encodeURIComponent('mcp-job')}`)).data;
+  assert.equal(row.actor, `job-r-${RUN}/mcp`);
+});
+await t('后台命令比任务晚结束：任务的汇总跟着重算；有后台命令在跑时 session/close 不断开这台机器', async () => {
+  const tok = await runTok('job-late');
+  const run = (await openRunAs(tok.token, 't-pw', '晚结束')).data.run;
+  const st = await startJob(tok.token, { command: 'sleep 2; echo late; exit 3', run });
+  assert.equal(st.status, 201, JSON.stringify(st.data));
+  const end = await api('POST', '/v1/runs/end', { token: tok.token, json: { run } });
+  assert.deepEqual([end.data.steps, end.data.failed], [1, 0]);
+  const close = await api('POST', '/v1/session/close', { token: tok.token, json: { connection: 't-pw' } });
+  assert.deepEqual([close.status, close.data.closed], [200, []]);
+  const done = await drainJob(tok.token, st.data.job);
+  assert.deepEqual([done.last.state, done.last.exitCode, done.stdout], ['exited', 3, 'late\n']);
+  let r = await runRow(run);
+  for (let i = 0; i < 50 && r.outcome !== 'steps=1 failed=1 denied=0'; i++) {
+    await new Promise((res) => setTimeout(res, 100));
+    r = await runRow(run);
+  }
+  assert.equal(r.outcome, 'steps=1 failed=1 denied=0');
+});
+await t('令牌名不能带 /（和 MCP 身份的 /mcp 后缀分不开）', async () => {
+  const r = await api('POST', '/v1/admin/tokens', { json: { name: `bad-${RUN}/mcp` } });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+});
+await t('CLI：job start / wait（退出码同 exec）/ poll / stop', async () => {
+  const st = cli(['job', 'start', 't-pw', 'echo cli-job; echo cli-err >&2; exit 3']);
+  assert.equal(st.code, 0, st.stderr);
+  const job = JSON.parse(st.stdout).job;
+  const w = cli(['job', 'wait', 't-pw', job]);
+  assert.equal(w.code, 1);
+  assert.equal(w.stdout, 'cli-job\n');
+  assert.equal(w.stderr, 'cli-err\n[remote] 命令退出码 3\n');
+  const p = JSON.parse(cli(['job', 'poll', '--stdout-offset', '4', 't-pw', job]).stdout);
+  assert.deepEqual([p.stdout, p.state, p.exitCode, p.ok], ['job\n', 'exited', 3, undefined]);
+  const ok = cli(['job', 'start', 't-pw', 'echo fine']);
+  assert.equal(cli(['job', 'wait', 't-pw', JSON.parse(ok.stdout).job]).code, 0);
+  const sl = cli(['job', 'start', '--timeout', '60000', 't-pw', 'sleep 4327']);
+  const stop = JSON.parse(cli(['job', 'stop', 't-pw', JSON.parse(sl.stdout).job]).stdout);
+  assert.deepEqual([stop.state, stop.stopped], ['stopped', true]);
+  assert.match(cli(['job', 'poll', 't-pw', 'nope']).stderr, /job id 必须是/);
+});
+for (const tok of runToks) await api('DELETE', `/v1/admin/tokens/${tok.id}`);
+
+console.log('\n主机 CA 和用户证书');
+// 在测试 sshd 上配主机证书和 TrustedUserCAKeys（运行时改，测完还原），sshd 收到 HUP 重新读配置
+const dockerSh = (cmd, input) => execFileSync('docker', ['exec', '-i', SSHD, 'sh', '-c', cmd], { input, encoding: 'utf8' });
+const reloadSshd = async () => {
+  dockerSh('kill -HUP 1');
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 200));
+    try {
+      execFileSync('ssh-keyscan', ['-p', '2222', '-t', 'ed25519', '127.0.0.1'], { stdio: 'ignore', timeout: 3000 });
+      return;
+    } catch {}
+  }
+  throw new Error('sshd 重新加载后没起来');
+};
+const CERT_DIR = fs.mkdtempSync(path.join(TMP, 'certs-'));
+const keygen = (...args) => execFileSync('ssh-keygen', args, { cwd: CERT_DIR, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
+keygen('-q', '-t', 'ed25519', '-N', '', '-C', 'e2e-host-ca', '-f', path.join(CERT_DIR, 'host_ca'));
+fs.writeFileSync(path.join(CERT_DIR, 'host.pub'), dockerSh('cat /etc/ssh/ssh_host_ed25519_key.pub'));
+/** 给测试 sshd 的 ed25519 主机公钥签证书，装进容器 */
+const installHostCert = async (principals, validity = '-5m:+1h') => {
+  keygen('-q', '-s', path.join(CERT_DIR, 'host_ca'), '-h', '-I', 'e2e-host', '-n', principals, '-V', validity, path.join(CERT_DIR, 'host.pub'));
+  dockerSh('cat > /etc/ssh/ssh_host_ed25519_key-cert.pub', fs.readFileSync(path.join(CERT_DIR, 'host-cert.pub')));
+  await reloadSshd();
+};
+const hostCaLine = fs.readFileSync(path.join(CERT_DIR, 'host_ca.pub'), 'utf8').trim();
+const addCa = (body) => api('POST', '/v1/admin/host-cas', { json: { name: 'e2e-ca', publicKey: hostCaLine, ...body } });
+const dropCas = async () => {
+  for (const c of (await api('GET', '/v1/admin/host-cas')).data) await api('DELETE', `/v1/admin/host-cas/${c.id}`);
+};
+const unpin = () => api('POST', '/v1/admin/known-hosts/delete', { json: { host: '127.0.0.1', port: 2222 } });
+const testConn = (connection) => api('POST', '/v1/admin/test', { json: { connection } });
+let certKeyId = null;
+try {
+  dockerSh(
+    "printf 'HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub\\nTrustedUserCAKeys /etc/ssh/cfssh_user_ca.pub\\n' > /etc/ssh/sshd_config.d/cfssh-cert.conf && touch /etc/ssh/cfssh_user_ca.pub",
+  );
+  await installHostCert('127.0.0.1,cfssh-target');
+  await dropCas();
+
+  await t('没登记主机 CA 时照旧要求登记指纹（412）', async () => {
+    await unpin();
+    const r = await testConn('t-pw');
+    assert.equal(r.status, 412, JSON.stringify(r.data));
+    assert.equal(r.data.fingerprint, hostFp);
+  });
+
+  await t('登记主机 CA：@cert-authority 行带出主机名单，先写审计；同一把 CA 不能登记两次', async () => {
+    const r = await api('POST', '/v1/admin/host-cas', { json: { name: 'e2e-ca', publicKey: `@cert-authority 127.0.0.1,*.e2e.test ${hostCaLine}` } });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    assert.deepEqual(r.data.hosts, ['127.0.0.1', '*.e2e.test']);
+    assert.match(r.data.fingerprint, /^SHA256:/);
+    const again = await addCa({ name: 'e2e-ca2', hosts: ['*'] });
+    assert.equal(again.status, 409);
+    const a = (await api('GET', '/v1/admin/audit?action=host-ca.add&limit=1')).data[0];
+    assert.equal(a.outcome, 'ok');
+    assert.match(a.detail, /e2e-ca ssh-ed25519 SHA256:\S+ 负责 127\.0\.0\.1, \*\.e2e\.test/);
+    assert.equal((await addCa({ name: 'bad', hosts: ['a b'] })).status, 400);
+    assert.equal((await addCa({ name: 'bad', hosts: [] })).status, 400);
+    // OpenSSH 的 !排除 和 [主机]:端口 不支持，写在请求里还是 @cert-authority 行里都拒绝
+    assert.equal((await addCa({ name: 'bad', hosts: ['*', '!db.e2e.test'] })).status, 400);
+    for (const line of [`@cert-authority *,!db.e2e.test ${hostCaLine}`, `@cert-authority [127.0.0.1]:2222 ${hostCaLine}`]) {
+      assert.equal((await api('POST', '/v1/admin/host-cas', { json: { name: 'bad', publicKey: line } })).status, 400, line.slice(0, 40));
+    }
+    assert.equal((await api('POST', '/v1/admin/host-cas', { json: { name: 'bad', publicKey: 'ssh-ed25519 AAAA' } })).status, 400);
+  });
+
+  await t('主机出示 CA 签的证书：不用登记指纹也能连，结果写明是哪把 CA', async () => {
+    const r = await testConn('t-pw');
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.hostCa, 'e2e-ca');
+    assert.equal(r.data.fingerprint, hostFp, '指纹是证书里那把公钥的');
+    assert.equal((await api('GET', '/v1/admin/known-hosts')).data.filter((k) => k.host === '127.0.0.1' && k.port === 2222).length, 0, '不会自动登记');
+    const ex = remoteExec('t-pw', 'echo via-cert');
+    assert.equal(ex.stdout, 'via-cert\n');
+  });
+
+  await t('证书过期、主机名不在证书里时拒绝（412，带原因和指纹）', async () => {
+    await installHostCert('127.0.0.1', '20200101:20200102');
+    let r = await testConn('t-pw');
+    assert.equal(r.status, 412);
+    assert.match(r.data.error, /主机证书没通过校验（证书已经过期/);
+    assert.equal(r.data.fingerprint, hostFp);
+    await installHostCert('other.e2e.test');
+    r = await testConn('t-pw');
+    assert.equal(r.status, 412);
+    assert.match(r.data.error, /里没有 127\.0\.0\.1/);
+    const en = await api('POST', '/v1/admin/test', { json: { connection: 't-pw' }, headers: { 'X-CFSSH-Lang': 'en' } });
+    assert.match(en.data.error, /failed verification \(the certificate host names \(other\.e2e\.test\) do not include 127\.0\.0\.1\)/);
+    await installHostCert('127.0.0.1,cfssh-target');
+  });
+
+  await t('CA 不负责这个主机名时不请主机出示证书；删掉 CA 后连不上', async () => {
+    await dropCas();
+    assert.equal((await addCa({ hosts: ['*.e2e.test'] })).status, 201);
+    assert.equal((await testConn('t-pw')).status, 412);
+    await dropCas();
+    assert.equal((await addCa({ hosts: ['127.0.0.*'] })).status, 201);
+    assert.equal((await testConn('t-pw')).status, 200);
+    await dropCas();
+    assert.equal((await testConn('t-pw')).status, 412);
+    assert.equal((await api('GET', '/v1/admin/audit?action=host-ca.delete&limit=1')).data[0].outcome, 'ok');
+  });
+
+  await t('登记过指纹的主机按登记的比对，证书不起作用', async () => {
+    assert.equal((await addCa({ hosts: ['*'] })).status, 201);
+    assert.equal(cli(['trust-host', '--fingerprint', hostFp, 't-pw']).code, 0);
+    const r = await testConn('t-pw');
+    assert.equal(r.status, 200);
+    assert.equal(r.data.hostCa, undefined);
+    await dropCas();
+  });
+
+  await t('用密钥库的密钥签发短期证书登录：目标机只信任 CA，不需要 authorized_keys', async () => {
+    const k = await api('POST', '/v1/admin/keys', { json: { name: 'e2e-user-ca', generate: true, algorithm: 'ed25519' } });
+    assert.equal(k.status, 201, JSON.stringify(k.data));
+    certKeyId = k.data.id;
+    dockerSh('cat > /etc/ssh/cfssh_user_ca.pub', `${k.data.publicKey}\n`);
+    await reloadSshd();
+    // nopw 没有 authorized_keys：直接用这把密钥登录不了，签证书才行
+    await putConn('t-cert', { ...base, username: 'nopw', keyId: certKeyId });
+    let r = await testConn('t-cert');
+    assert.equal(r.status, 502, JSON.stringify(r.data));
+    assert.match(r.data.error, /认证失败/);
+    await putConn('t-cert', { ...base, username: 'nopw', keyId: certKeyId, keyCert: true });
+    const conn = (await api('GET', '/v1/admin/connections')).data.find((c) => c.name === 't-cert');
+    assert.equal(conn.keyCert, true);
+    r = await testConn('t-cert');
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    const ex = await api('POST', '/v1/exec', { json: { connection: 't-cert', command: 'id -un; tty || true' }, token: client.token });
+    assert.equal(ex.status, 200, JSON.stringify(ex.data));
+    assert.match(ex.data.stdout, /^nopw\n/);
+    // sshd 日志里能看到证书的 Key ID 和 CA 指纹
+    const logs = spawnSync('docker', ['logs', '--tail', '200', SSHD], { encoding: 'utf8' });
+    assert.match(logs.stdout + logs.stderr, /Accepted publickey for nopw .*ID cf-ssh-gateway t-cert \(serial \d+\) CA ED25519 /);
+    const a = (await api('GET', '/v1/admin/audit?action=conn.update&connection=t-cert&limit=1')).data[0];
+    assert.match(a.detail, /签发短期证书登录/);
+  });
+
+  await t('签发证书只能配密钥库的密钥；保存前测试也能用证书', async () => {
+    const bad = await api('PUT', '/v1/admin/connections/t-cert2', { json: { ...base, password: 'x', keyCert: true } });
+    assert.equal(bad.status, 400);
+    assert.match(bad.data.error, /keyCert 只能和密钥库的密钥/);
+    const draft = await api('POST', '/v1/admin/test-draft', { json: { name: 'draft-cert', ...base, username: 'nopw', keyId: certKeyId, keyCert: true } });
+    assert.equal(draft.status, 200, JSON.stringify(draft.data));
+    const direct = await api('POST', '/v1/admin/test-draft', { json: { name: 'draft-cert', ...base, username: 'nopw', keyId: certKeyId } });
+    assert.equal(direct.status, 502);
+  });
+
+  await t('当跳板的机器也能用证书登录（证书带 permit-port-forwarding）', async () => {
+    await putConn('t-cert-via', { host: 'cfssh-target', port: 22, username: 'tester', password: 'testpass123', jumpHosts: ['t-cert'] });
+    await api('POST', '/v1/admin/known-hosts/delete', { json: { host: 'cfssh-target', port: 22 } });
+    const fp = (await testConn('t-cert-via')).data.fingerprint;
+    assert.equal(cli(['trust-host', '--fingerprint', fp, 't-cert-via']).code, 0);
+    const r = await testConn('t-cert-via');
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+  });
+} finally {
+  await api('DELETE', '/v1/admin/connections/t-cert-via');
+  await api('DELETE', '/v1/admin/connections/t-cert');
+  if (certKeyId) await api('DELETE', `/v1/admin/keys/${certKeyId}`);
+  await dropCas();
+  dockerSh('rm -f /etc/ssh/sshd_config.d/cfssh-cert.conf /etc/ssh/ssh_host_ed25519_key-cert.pub /etc/ssh/cfssh_user_ca.pub');
+  await reloadSshd();
+  // 还原：127.0.0.1:2222 登记着测试 sshd 的指纹
+  await unpin();
+  assert.equal(cli(['trust-host', '--fingerprint', hostFp, 't-pw']).code, 0);
+}
 
 console.log('\n多语言');
 const HAN = /[一-鿿]/;

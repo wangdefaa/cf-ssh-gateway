@@ -1,5 +1,6 @@
 // 总览页：全局指标卡、活动柱状图、Top 排行（机器 / 身份 / 操作）、最近失败与审计保留状态
 
+import { actorLabel } from '../actor.js';
 import { getOverview } from '../api.js';
 import { msToLocal } from '../audit-export.js';
 import { clear, formatTime, h, iconButton, loadInto, renderEmpty, svgEl, svgIcon } from '../dom.js';
@@ -427,7 +428,7 @@ function renderRankings(data, range) {
       items: Array.isArray(data.topActors) ? data.topActors : [],
       keyPrefix: 'a',
       hrefOf: (it) => auditHref({ actor: it.name, since: data.from }),
-      labelOf: (it) => it.name,
+      labelOf: (it) => actorLabel(it.name),
       monoLabel: true,
     }),
     renderRankCard({
@@ -457,11 +458,13 @@ function renderRecentFailures(data, range) {
           { class: 'ov-fail-list' },
           rows.map((r) => {
             const [label, icon] = meta[r.action] || [r.action, 'info'];
+            // 任务里失败的步骤：审计页会列出所在的任务，open 让它一进来就展开
             const href = auditHref({
               actor: r.actor || undefined,
               action: r.action || undefined,
               connection: r.connection || undefined,
               outcome: 'failure',
+              open: r.parent_id || undefined,
               since: data.from,
             });
             return h(
@@ -473,7 +476,7 @@ function renderRecentFailures(data, range) {
                 { class: 'ov-fail-meta' },
                 h('span', { class: 'ov-fail-act' }, svgIcon(icon, 14), label),
                 r.connection ? h('span', { class: 'ov-fail-conn mono' }, r.connection) : null,
-                h('span', { class: 'ov-fail-actor' }, r.actor || ''),
+                r.actor ? h('span', { class: 'ov-fail-actor' }, actorLabel(r.actor)) : null,
               ),
               h('span', { class: 'ov-fail-outcome', title: r.outcome || '' }, r.outcome || ''),
             );
@@ -538,7 +541,7 @@ export function renderOverview(container, ctx) {
             range = value;
             const nextHash = `#/overview?range=${value}`;
             if (location.hash !== nextHash) history.pushState(null, '', nextHash);
-            reload({ mark: false });
+            reload({ mark: false, enter: true });
           },
         }),
         label,

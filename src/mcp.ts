@@ -1,19 +1,26 @@
 import type { Env, Fail } from './env';
 import type { Actor } from './auth';
+import type { JobView } from './session';
 import { listConns } from './db';
 import { normalizeFingerprint } from './hostkey';
 import {
   HttpError,
   audited,
   connParam,
+  endRun,
   failOutcome,
   execAuditDetail,
+  intParam,
+  jobParam,
+  openRun,
   optBool,
   optPrivilege,
   optInt,
   optStr,
   pathParam,
   readJson,
+  runParam,
+  runParent,
   scopeOf,
   strParam,
   stubFor,
@@ -21,6 +28,7 @@ import {
 import { filterByScope } from './scope';
 import { b64decode, b64encode } from './crypto';
 import { VERSION } from './version';
+import { JOB_TIMEOUT_DEFAULT, JOB_TIMEOUT_MAX, JOB_WAIT_MAX } from './jobbuf';
 
 /**
  * 无状态的 MCP Streamable HTTP 端点：只处理 POST 的单条 JSON-RPC 消息，
@@ -45,9 +53,12 @@ const INSTRUCTIONS = `通过 Cloudflare 上的 SSH 网关操作远端服务器�
 - 首次连接会因主机公钥未登记而失败并返回 SHA256 指纹；只有用户明确确认信任该指纹后，才能调用 ssh_trust_host。
 - 主机已登记过公钥时，网关不允许用普通 token 追加别的公钥类型；遇到公钥不一致或握手失败，交给用户调查，不要尝试绕过。
 - 配置了命令白名单的连接不能用文件读写工具。
+- 改已有文件：先 ssh_read_file，改完用 ssh_write_file 写回时带上读到的 sha256（expectSha256）。报 409「已经被改过」时重新读取再改，不要改用 overwrite 硬写。
 - 令牌可能只允许访问部分连接，或带有自己的命令黑白名单（和连接的名单同时生效）。被拒绝（403）时如实告诉用户，不要换写法绕过。
 - 令牌可能有有效期和使用次数上限（每次执行命令、读写文件、登记指纹各算一次）。报「token 已过期」或「token 的使用次数已用完」时不要重试，告诉用户去管理网页换新令牌或调整上限。
 - 命令末尾启动后台进程时要重定向输出（> /tmp/x.log 2>&1 < /dev/null &），否则会等到超时。
+- 要跑很久的命令（编译、安装、备份，预计超过一分钟）用 ssh_job_start 放到后台，再用 ssh_job_poll 取输出，不要让 ssh_exec 一直等。
+- 预计在同一台机器上做 3 步以上（执行命令、读写文件）时，先用 ssh_run_start 开一个任务、写明目的，之后每步带上返回的 runId，做完调用 ssh_run_end。审计里这些步骤折成一条。只做一两步时不用开。任务空闲 15 分钟或超过 4 小时自动结束，之后再带这个 runId 会被拒绝，重新开一个即可。
 - 大文件请让用户用 cfssh upload/download。`;
 
 const TOOLS = [
@@ -83,6 +94,7 @@ const TOOLS = [
           enum: ['sudo', 'su'],
           description: '用 sudo 或 su 提权执行（目标用户和密码在网关的机器设置里，要机器允许提权）。只支持非交互命令',
         },
+        runId: { type: 'integer', minimum: 1, description: '挂进哪个任务（ssh_run_start 返回的 runId），可选' },
       },
       required: ['connection', 'command'],
       additionalProperties: false,
@@ -90,15 +102,78 @@ const TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   },
   {
+    name: 'ssh_job_start',
+    title: '在后台执行命令',
+    description: `命令要跑很久（编译、安装、备份等，预计超过一分钟）时用：开起来马上返回 jobId，之后用 ssh_job_poll 取输出、看结束没有，用 ssh_job_stop 停掉。权限检查、计次、审计和 ssh_exec 一样。一台机器最多同时跑 4 条，结束后结果保留 10 分钟；网关重启会丢掉还在跑的命令。危险操作执行前必须先征得用户同意。`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        connection: { type: 'string', description: '连接名' },
+        command: { type: 'string', description: '要执行的命令' },
+        directory: { type: 'string', description: '远端工作目录' },
+        timeoutMs: {
+          type: 'integer',
+          minimum: 1,
+          maximum: JOB_TIMEOUT_MAX,
+          description: `超时毫秒，默认 ${JOB_TIMEOUT_DEFAULT}（30 分钟），最长 ${JOB_TIMEOUT_MAX}（4 小时）`,
+        },
+        pty: { type: 'boolean', description: '是否分配伪终端（stderr 会并入 stdout）' },
+        privilege: {
+          type: 'string',
+          enum: ['sudo', 'su'],
+          description: '用 sudo 或 su 提权执行（目标用户和密码在网关的机器设置里，要机器允许提权）。只支持非交互命令',
+        },
+        runId: { type: 'integer', minimum: 1, description: '挂进哪个任务（ssh_run_start 返回的 runId），可选' },
+      },
+      required: ['connection', 'command'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  {
+    name: 'ssh_job_poll',
+    title: '取后台命令的输出',
+    description: `取 ssh_job_start 开的命令的输出。第一次偏移不填，之后填上次返回的 stdoutOffset、stderrOffset。state 是 running 表示还在跑；more 为 true 表示还有没取完的输出，马上再取。waitMs 让网关等到有新输出或命令结束再返回（默认 10000，最长 ${JOB_WAIT_MAX}），不用频繁调用。每路只留最近 1 MiB，取得太慢时 stdoutSkipped / stderrSkipped 是跳过的字节数。`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        connection: { type: 'string', description: '连接名，和开命令时一样' },
+        jobId: { type: 'string', pattern: '^[0-9a-f]{24}$', description: 'ssh_job_start 返回的 jobId' },
+        stdoutOffset: { type: 'integer', minimum: 0, description: '从 stdout 的哪个字节开始取，默认 0' },
+        stderrOffset: { type: 'integer', minimum: 0, description: '从 stderr 的哪个字节开始取，默认 0' },
+        waitMs: { type: 'integer', minimum: 0, maximum: JOB_WAIT_MAX, description: '没有新输出时最多等多久，默认 10000' },
+      },
+      required: ['connection', 'jobId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  },
+  {
+    name: 'ssh_job_stop',
+    title: '停掉后台命令',
+    description: '停掉 ssh_job_start 开的命令（发 KILL）。停之前要向用户说明。返回最后的状态；没取完的输出之后还能用 ssh_job_poll 取。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        connection: { type: 'string', description: '连接名，和开命令时一样' },
+        jobId: { type: 'string', pattern: '^[0-9a-f]{24}$', description: 'ssh_job_start 返回的 jobId' },
+      },
+      required: ['connection', 'jobId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  },
+  {
     name: 'ssh_read_file',
     title: '读取远端小文件',
-    description: `通过 SFTP 读取远端文件（默认上限 ${READ_DEFAULT} 字节，最大 ${READ_MAX}）。UTF-8 文本原样返回，否则返回 base64。`,
+    description: `通过 SFTP 读取远端文件（默认上限 ${READ_DEFAULT} 字节，最大 ${READ_MAX}）。UTF-8 文本原样返回，否则返回 base64。结果最后单独一段给出内容的 sha256，改完写回时填进 ssh_write_file 的 expectSha256。`,
     inputSchema: {
       type: 'object',
       properties: {
         connection: { type: 'string' },
         path: { type: 'string', description: '远端文件路径' },
         maxBytes: { type: 'integer', minimum: 1, maximum: READ_MAX },
+        runId: { type: 'integer', minimum: 1, description: '挂进哪个任务（ssh_run_start 返回的 runId），可选' },
       },
       required: ['connection', 'path'],
       additionalProperties: false,
@@ -108,7 +183,7 @@ const TOOLS = [
   {
     name: 'ssh_write_file',
     title: '写入远端小文件',
-    description: `通过 SFTP 写入远端文件（最大 ${WRITE_MAX} 字节），先写 .part 再原子替换。目标已存在时必须 overwrite=true，且覆盖前要征得用户同意。目录必须已存在。`,
+    description: `通过 SFTP 写入远端文件（最大 ${WRITE_MAX} 字节），先写 .part 再原子替换。目标已存在时必须 overwrite=true，且覆盖前要征得用户同意。目录必须已存在。改已有文件时建议带上读取时拿到的 expectSha256：文件在这期间被改过就拒绝写入（409），重新读取再改。`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -117,6 +192,12 @@ const TOOLS = [
         content: { type: 'string', description: '文件内容' },
         encoding: { type: 'string', enum: ['utf8', 'base64'], description: 'content 的编码，默认 utf8' },
         overwrite: { type: 'boolean', description: '目标已存在时是否覆盖，默认 false' },
+        expectSha256: {
+          type: 'string',
+          pattern: '^[0-9a-fA-F]{64}$',
+          description: '只覆盖内容是这个 sha256 的版本（ssh_read_file 返回的）。带了它就不用 overwrite',
+        },
+        runId: { type: 'integer', minimum: 1, description: '挂进哪个任务（ssh_run_start 返回的 runId），可选' },
       },
       required: ['connection', 'path', 'content'],
       additionalProperties: false,
@@ -139,6 +220,36 @@ const TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
+  {
+    name: 'ssh_run_start',
+    title: '开一个任务',
+    description:
+      '在同一台机器上要做多步操作时先开一个任务，返回 runId；之后 ssh_exec、ssh_job_start、ssh_read_file、ssh_write_file 带上它，审计里这些步骤折成一条，能看到每一步。开任务本身不碰机器、不占使用次数，每一步照常计次、照常检查权限。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        connection: { type: 'string', description: '连接名，一个任务只用于这一台机器' },
+        purpose: { type: 'string', description: '这次要做什么，一句话（最多 120 字），显示在审计里' },
+      },
+      required: ['connection'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'ssh_run_end',
+    title: '结束任务',
+    description: '做完后结束任务，返回步数、失败和被拒绝的步数。忘了调用也会在空闲 15 分钟后自动结束。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'integer', minimum: 1, description: 'ssh_run_start 返回的 runId' },
+      },
+      required: ['runId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
 ];
 
 type Json = Record<string, unknown>;
@@ -153,6 +264,13 @@ function rpcError(id: unknown, code: number, message: string, status = 200): Res
 
 function text(t: string, isError = false) {
   return { content: [{ type: 'text', text: t }], isError };
+}
+
+/** 后台命令的状态和这一段输出；结束了但没成功（非零退出、超时、异常断开）时标 isError */
+function jobText(r: JobView & { stopped?: boolean }) {
+  const { ok: _, job, ...rest } = r;
+  const failed = r.state === 'timeout' || r.state === 'abnormal' || (r.state === 'exited' && r.exitCode !== 0);
+  return text(JSON.stringify({ jobId: job, ...rest }, null, 2), failed);
 }
 
 function failText(f: Fail) {
@@ -180,11 +298,13 @@ async function callTool(name: string, args: Json, env: Env, ctx: ExecutionContex
         privilege: optPrivilege(args.privilege),
         scope,
       };
+      const e = { action: 'exec', connection: p.connection, detail: await execAuditDetail(env, p) };
+      const parentId = await runParent(env, ctx, who, runParam(args.runId), e);
       const r = await audited(
         env,
         ctx,
         who,
-        { action: 'exec', connection: p.connection, detail: await execAuditDetail(env, p) },
+        { ...e, parentId },
         async (started) => await stubFor(env, p.connection).exec({ ...p, audit: started }),
         (r) => (r.ok ? (r.timedOut ? 'timeout' : r.abnormal ? 'abnormal' : `exit=${r.exitCode}`) : failOutcome(r)),
       );
@@ -200,6 +320,56 @@ async function callTool(name: string, args: Json, env: Env, ctx: ExecutionContex
       }
       return text(JSON.stringify(body, null, 2), r.exitCode !== 0 || r.timedOut || r.abnormal);
     }
+    case 'ssh_job_start': {
+      const p = {
+        connection: connParam(args.connection),
+        command: strParam(args.command, 'command'),
+        directory: optStr(args.directory, 'directory'),
+        timeoutMs: optInt(args.timeoutMs, 'timeoutMs', 1, JOB_TIMEOUT_MAX),
+        pty: optBool(args.pty, 'pty'),
+        privilege: optPrivilege(args.privilege),
+        scope,
+      };
+      const e = { action: 'exec', connection: p.connection, detail: await execAuditDetail(env, p) };
+      const parentId = await runParent(env, ctx, who, runParam(args.runId), e);
+      const r = await audited(
+        env,
+        ctx,
+        who,
+        { ...e, parentId },
+        async (started) => await stubFor(env, p.connection).startJob({ ...p, owner: who.name, audit: started }),
+        (r) => (r.ok ? null : failOutcome(r)),
+      );
+      if (!r.ok) return failText(r);
+      return text(JSON.stringify({ jobId: r.job, timeoutMs: r.timeoutMs }, null, 2));
+    }
+    case 'ssh_job_poll': {
+      const p = {
+        connection: connParam(args.connection),
+        scope,
+        owner: who.name,
+        ownerSince: who.issued?.createdAt,
+        job: jobParam(args.jobId),
+        stdoutOffset: optInt(args.stdoutOffset, 'stdoutOffset', 0, Number.MAX_SAFE_INTEGER) ?? 0,
+        stderrOffset: optInt(args.stderrOffset, 'stderrOffset', 0, Number.MAX_SAFE_INTEGER) ?? 0,
+        waitMs: optInt(args.waitMs, 'waitMs', 0, JOB_WAIT_MAX) ?? 10_000,
+      };
+      const r = await stubFor(env, p.connection).pollJob(p);
+      if (!r.ok) return failText(r);
+      return jobText(r);
+    }
+    case 'ssh_job_stop': {
+      const p = {
+        connection: connParam(args.connection),
+        scope,
+        owner: who.name,
+        ownerSince: who.issued?.createdAt,
+        job: jobParam(args.jobId),
+      };
+      const r = await stubFor(env, p.connection).stopJob(p);
+      if (!r.ok) return failText(r);
+      return jobText(r);
+    }
     case 'ssh_read_file': {
       const p = {
         connection: connParam(args.connection),
@@ -207,20 +377,25 @@ async function callTool(name: string, args: Json, env: Env, ctx: ExecutionContex
         maxBytes: optInt(args.maxBytes, 'maxBytes', 1, READ_MAX) ?? READ_DEFAULT,
         scope,
       };
+      const e = { action: 'read-file', connection: p.connection, detail: p.path };
+      const parentId = await runParent(env, ctx, who, runParam(args.runId), e);
       const r = await audited(
         env,
         ctx,
         who,
-        { action: 'read-file', connection: p.connection, detail: p.path },
+        { ...e, parentId },
         async () => await stubFor(env, p.connection).readFile(p),
         (r) => (r.ok ? `ok size=${r.size}` : failOutcome(r)),
       );
       if (!r.ok) return failText(r);
+      let body: string;
       try {
-        return text(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(r.data));
+        body = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(r.data);
       } catch {
-        return text(`（二进制文件，${r.size} 字节，base64）\n${b64encode(r.data)}`);
+        body = `（二进制文件，${r.size} 字节，base64）\n${b64encode(r.data)}`;
       }
+      // 版本单独一段，不混进文件内容
+      return { content: [{ type: 'text', text: body }, { type: 'text', text: `sha256: ${r.sha256}` }], isError: false };
     }
     case 'ssh_write_file': {
       const encoding = optStr(args.encoding, 'encoding') ?? 'utf8';
@@ -228,23 +403,33 @@ async function callTool(name: string, args: Json, env: Env, ctx: ExecutionContex
       if (typeof args.content !== 'string') throw new HttpError(400, 'content 必须是字符串');
       const data = encoding === 'base64' ? b64decode(args.content) : new TextEncoder().encode(args.content);
       if (data.byteLength > WRITE_MAX) throw new HttpError(413, `内容超过 ${WRITE_MAX} 字节，请用 cfssh upload`);
+      const expect = optStr(args.expectSha256, 'expectSha256');
+      if (expect !== undefined && !/^[0-9a-f]{64}$/i.test(expect)) throw new HttpError(400, 'expectSha256 必须是 64 位十六进制的 sha256');
       const p = {
         connection: connParam(args.connection),
         path: pathParam(args.path),
         data,
         overwrite: optBool(args.overwrite, 'overwrite') ?? false,
+        expectSha256: expect?.toLowerCase(),
         scope,
       };
+      const mode = p.expectSha256 ? `, if sha256=${p.expectSha256.slice(0, 12)}…` : p.overwrite ? ', overwrite' : '';
+      const e = {
+        action: 'write-file',
+        connection: p.connection,
+        detail: `${p.path} (${data.byteLength} bytes${mode})`,
+      };
+      const parentId = await runParent(env, ctx, who, runParam(args.runId), e);
       const r = await audited(
         env,
         ctx,
         who,
-        { action: 'write-file', connection: p.connection, detail: `${p.path} (${data.byteLength} bytes${p.overwrite ? ', overwrite' : ''})` },
+        { ...e, parentId },
         async () => await stubFor(env, p.connection).writeFile(p),
         (r) => (r.ok ? (r.overwritten ? 'overwritten' : 'created') : failOutcome(r)),
       );
       if (!r.ok) return failText(r);
-      return text(`已写入 ${p.path}（${r.size} 字节${r.overwritten ? '，覆盖了原文件' : ''}）`);
+      return text(`已写入 ${p.path}（${r.size} 字节${r.overwritten ? '，覆盖了原文件' : ''}）\nsha256: ${r.sha256}`);
     }
     case 'ssh_trust_host': {
       const fp = normalizeFingerprint(strParam(args.fingerprint, 'fingerprint'));
@@ -260,6 +445,20 @@ async function callTool(name: string, args: Json, env: Env, ctx: ExecutionContex
       );
       if (!r.ok) return failText(r);
       return text(r.result === 'added' ? `已登记 ${r.keyType} ${r.fingerprint}` : `该公钥已登记过（${r.keyType} ${r.fingerprint}）`);
+    }
+    case 'ssh_run_start': {
+      const r = await openRun(env, ctx, who, connParam(args.connection), optStr(args.purpose, 'purpose'));
+      return text(
+        JSON.stringify(
+          { runId: r.run, idleTimeoutMs: r.idleTimeoutMs, maxDurationMs: r.maxDurationMs, maxSteps: r.maxSteps },
+          null,
+          2,
+        ),
+      );
+    }
+    case 'ssh_run_end': {
+      const r = await endRun(env, who, intParam(args.runId, 'runId', 1, Number.MAX_SAFE_INTEGER));
+      return text(JSON.stringify({ runId: r.run, steps: r.steps, failed: r.failed, denied: r.denied, reason: r.reason }, null, 2));
     }
   }
   return null;

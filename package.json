@@ -3,6 +3,7 @@
   "version": "0.5.0",
   "description": "运行在 Cloudflare Workers 上的 SSH 网关：网页管理、浏览器终端、HTTP 和 MCP 接口、审计",
   "scripts": {
+    "postinstall": "node scripts/patch-ssh2.mjs",
     "dev": "wrangler dev --port 8787 --ip 127.0.0.1 --test-scheduled",
     "deploy": "npm run db:migrate:remote && wrangler deploy",
     "typecheck": "wrangler types --include-env=false && tsc -p .",
@@ -12,7 +13,7 @@
     "test:e2e": "node test/e2e.mjs",
     "test:e2e:ui": "node test/e2e-ui.mjs",
     "test:ui-lint": "node test/ui-lint.mjs",
-    "test:unit": "node test/unit-audit.mjs && node test/unit-audit-export.mjs && node test/unit-archive.mjs && node test/unit-execout.mjs && node test/unit-recording.mjs && node test/unit-overview.mjs && node test/unit-access.mjs && node test/unit-scope.mjs && node test/unit-privilege.mjs && node test/unit-cli.mjs && node test/unit-i18n.mjs && node test/unit-network.mjs && node test/unit-vpc.mjs"
+    "test:unit": "node test/unit-audit.mjs && node test/unit-audit-export.mjs && node test/unit-archive.mjs && node test/unit-execout.mjs && node test/unit-recording.mjs && node test/unit-overview.mjs && node test/unit-run.mjs && node test/unit-run-replay.mjs && node test/unit-ansi.mjs && node test/unit-jobbuf.mjs && node test/unit-sshcert.mjs && node test/unit-sysinfo.mjs && node test/unit-access.mjs && node test/unit-aliases.mjs && node test/unit-scope.mjs && node test/unit-privilege.mjs && node test/unit-cli.mjs && node test/unit-i18n.mjs && node test/unit-network.mjs && node test/unit-vpc.mjs"
   },
   "type": "module",
   "dependencies": {
@@ -38,7 +39,7 @@
   "cloudflare": {
     "bindings": {
       "MASTER_KEY": {
-        "description": "加密机器凭据的主密钥，必须是 base64 编码的 32 字节。用 `openssl rand -base64 32` 生成，**另外备份一份**：丢了它，已保存的凭据就解不开了。"
+        "description": "加密机器凭据、命令输出和终端录像的主密钥，必须是 base64 编码的 32 字节。用 `openssl rand -base64 32` 生成，**另外备份一份**：丢了它，已保存的凭据、输出和录像就解不开了。"
       },
       "ADMIN_TOKEN": {
         "description": "登录管理网页用的管理 token，至少 32 个字符。用 `openssl rand -base64 32 | tr -d '=+/'` 生成，保存在密码管理器里。"

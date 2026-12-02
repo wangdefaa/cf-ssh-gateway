@@ -1,9 +1,9 @@
 // 审计页的记录：按天分组，一条一行。标题一句话写谁在哪台机器上做了什么，下面一行是命令、路径这类内容。
-// 点一行在原地展开详情：完整的命令、终端里敲过的命令、报错原因和能用的操作。
+// 点一行在原地展开详情：完整的命令、终端里敲过的命令、任务的每一步、报错原因和能用的操作。
 // 机器详情页的近期记录仍用 ledger.js 的时间线
 
-import { collapsible, copyText, formatDuration, formatTime, h, richText, svgIcon } from './dom.js';
-import { openExecOutput } from './exec-output.js';
+import { collapsible, copyText, formatDuration, formatTime, h, openModal, richText, svgIcon } from './dom.js';
+import { cachedRunStepOutput, openExecOutput, outputCopyButton, renderInlineOutput, runStepOutput } from './exec-output.js';
 import { t } from './i18n.js';
 import {
   KIDS_SHOWN,
@@ -13,11 +13,17 @@ import {
   describeOutcome,
   listAllKids,
   renderKid,
+  runOpened,
+  runStats,
+  runSummary,
   shellReasons,
+  stepLabel,
   withMasks,
 } from './ledger.js';
+import { actorLabel } from './actor.js';
 import { animateHeight } from './motion.js';
 import { openReplay } from './replay.js';
+import { openRunReplay } from './run-replay.js';
 
 /**
  * 画记录要用的上下文：
@@ -43,11 +49,11 @@ function isTokenActor(actor, env) {
   return Boolean(base) && env.tokenNames.has(base);
 }
 
-/** 身份：令牌前面灰字标「令牌」 */
-function actorNode(actor, env) {
-  const name = String(actor || '') || '-';
-  if (!isTokenActor(actor, env)) return mono(name);
-  return richText(t('令牌 {name}'), { name: mono(name) }).map((p) =>
+/** 身份：令牌前面灰字标「令牌」；经 Access 的身份缩成名字后面的小标签 */
+function actorNode(actor, env, nameClass = 'm') {
+  const label = actorLabel(actor, { nameClass });
+  if (!isTokenActor(actor, env)) return label;
+  return richText(t('令牌 {name}'), { name: label }).map((p) =>
     typeof p === 'string' ? h('span', { class: 'aud-kind' }, p) : p,
   );
 }
@@ -97,9 +103,12 @@ function alone() {
     'token.update': t('{who} 修改令牌'),
     'token.revoke': t('{who} 吊销令牌'),
     'known-hosts.delete': t('{who} 删除指纹'),
+    'host-ca.add': t('{who} 登记主机 CA'),
+    'host-ca.delete': t('{who} 删除主机 CA'),
     'settings.update': t('{who} 修改设置'),
     'audit.export': t('{who} 导出审计'),
     'audit.prune': t('{who} 清理审计'),
+    'audit.archive.download': t('{who} 下载审计归档'),
     'exec.output.prune': t('{who} 清理输出'),
     'exec.output.purge': t('{who} 删除全部输出'),
     'recording.prune': t('{who} 清理录像'),
@@ -117,6 +126,12 @@ function title(row, env) {
     machine: row.connection ? machineNode(row.connection, env) : null,
     action: label,
   };
+  if (row.action === 'run' && slots.machine) {
+    // 目的是客户端自己写的：浅色，加引号
+    const purpose = String(row.detail || '').trim();
+    if (!purpose) return richText(t('{who} 在 {machine} 的任务'), slots);
+    return richText(t('{who} 在 {machine} 的任务「{purpose}」'), { ...slots, purpose });
+  }
   if (row.action === 'shell' && slots.machine) {
     if (row.outcome === 'started') return richText(t('{who} 在 {machine} 打开终端'), slots);
     const ended = row.duration_ms !== null && row.duration_ms !== undefined && !failedShell(row);
@@ -137,6 +152,9 @@ function title(row, env) {
  * 失败的会话照常写「失败 · 时长」
  */
 function result(row) {
+  // 任务：步数和失败、被拒绝的步数，按实时统计算（结束后也可能有晚到的步骤）
+  // 开任务时就被拒绝的记录不是任务，走下面普通的失败显示
+  if (row.action === 'run' && runOpened(row)) return runSummary(runStats(row), row.outcome === 'started');
   const res = describeOutcome(row);
   if (row.action !== 'shell' || row.outcome === 'started' || failedShell(row)) return res;
   const reason = String(row.outcome || '').split(' in=')[0];
@@ -149,8 +167,16 @@ function result(row) {
 const shellCmds = (row) =>
   (Array.isArray(row.commands) ? row.commands : []).filter((c) => c.outcome !== 'hidden' && c.detail).map((c) => c.detail);
 
-/** 标题下面一行：命令、路径这类内容（一行放不下省略）；终端会话是回放入口和敲过的命令 */
+/** 任务的步骤：上传完成那条和准备上传是同一步，不重复列 */
+const runSteps = (row) =>
+  (Array.isArray(row.commands) ? row.commands : []).filter((c) => c.action !== 'upload' && c.detail).map((c) => c.detail);
+
+/** 标题下面一行：命令、路径这类内容（一行放不下省略）；终端会话是回放入口和敲过的命令；任务是各步的命令和路径 */
 function whatLine(row) {
+  if (row.action === 'run') {
+    const steps = runSteps(row);
+    return steps.length ? h('span', { class: 'aud-what' }, withMasks(steps.join(' · '))) : null;
+  }
   if (row.action === 'shell') {
     const cmds = shellCmds(row);
     const link = canReplay(row)
@@ -195,24 +221,26 @@ function actionBtn(icon, label, onClick) {
   return h('button', { type: 'button', class: 'btn btn-secondary btn-sm', onClick }, svgIcon(icon, 14), label);
 }
 
-/** 终端会话的命令：先列前几条，「更多」时整份取来 */
-function detailKids(row) {
+/**
+ * 子记录列表：先列前几条，点「更多」时整份取来（列表只带了最近一部分时要去取）。
+ * render 画一条，shown 是收起时列几条
+ */
+function kidList(row, { render, shown, listTag = 'div', listClass, boxClass }) {
   const embedded = Array.isArray(row.commands) ? row.commands : [];
   const total = Math.max(row.command_count || 0, embedded.length);
-  if (!total) return null;
-  const list = h('div', { class: 'aud-kids' });
+  const list = h(listTag, { class: listClass });
   let all = total > embedded.length ? null : embedded;
   let open = false;
   const more = h('button', { type: 'button', class: 'aud-more' });
   const paint = () => {
-    const cmds = open ? all : (all || embedded).slice(0, KIDS_SHOWN);
-    list.replaceChildren(...cmds.map(renderKid));
-    more.hidden = total <= KIDS_SHOWN;
-    more.replaceChildren(svgIcon('chevron', 14), open ? t('收起') : t('更多 {n} 条', { n: total - KIDS_SHOWN }));
+    const kids = open ? all : (all || embedded).slice(0, shown);
+    list.replaceChildren(...kids.map(render));
+    more.hidden = total <= shown;
+    more.replaceChildren(svgIcon('chevron', 14), open ? t('收起') : t('更多 {n} 条', { n: total - shown }));
     more.classList.toggle('is-open', open);
     more.setAttribute('aria-expanded', String(open));
   };
-  const box = h('div', { class: 'aud-code aud-cmds' }, list, more);
+  const box = h('div', { class: boxClass }, list, more);
   more.addEventListener('click', async () => {
     if (open) {
       open = false;
@@ -235,7 +263,135 @@ function detailKids(row) {
     animateHeight(box, paint);
   });
   paint();
-  return block(t('命令'), box, t('共 {n} 条', { n: total }));
+  return { box, total };
+}
+
+/** 终端会话的命令 */
+function detailKids(row) {
+  const { box, total } = kidList(row, { render: renderKid, shown: KIDS_SHOWN, listClass: 'aud-kids', boxClass: 'aud-code aud-cmds' });
+  return total ? block(t('命令'), box, t('共 {n} 条', { n: total })) : null;
+}
+
+/**
+ * 任务里各步留存的输出：打开详情弹窗时才去取（不记审计），先占个位。
+ * 取到的按任务缓存在这一页，再打开时直接画，不再取
+ */
+function runOutputs(row) {
+  const waiting = [];
+  let active = false;
+  // 输出画在命令下面，「复制输出」浮在代码块右上角
+  const draw = (slot, out) => {
+    slot.out.replaceChildren(...renderInlineOutput(out));
+    const copy = outputCopyButton(out);
+    slot.tools.replaceChildren(...(copy ? [copy] : []));
+  };
+  const fill = (slot) => {
+    runStepOutput(row.id, slot.c.id).then(
+      (out) => animateHeight(slot.box, () => draw(slot, out)),
+      (err) =>
+        animateHeight(slot.box, () =>
+          slot.out.replaceChildren(h('div', { class: 'aud-term-note' }, t('输出取不到：{msg}', { msg: err?.message || t('加载失败') }))),
+        ),
+    );
+  };
+  return {
+    /** box 是这一步的代码块，out 是命令下面放输出的位置，tools 放「复制输出」 */
+    attach(c, { box, out, tools }) {
+      const slot = { c, box, out, tools };
+      const done = cachedRunStepOutput(row.id, c.id);
+      if (done) draw(slot, done);
+      else {
+        out.append(h('div', { class: 'aud-term-wait' }, t('正在取输出')));
+        if (active) fill(slot);
+        else waiting.push(slot);
+      }
+    },
+    start() {
+      if (active) return;
+      active = true;
+      for (const slot of waiting.splice(0)) fill(slot);
+    },
+  };
+}
+
+const hasStored = (c) => c.action === 'exec' && (c.exec_output === 'saved' || c.exec_output === 'truncated');
+
+/**
+ * 一步的代码块：命令前面带 $，下面接着输出；文件操作写路径。不换行，太宽横向滚动，太高纵向滚动
+ */
+function stepTerm(c, masked, outputs) {
+  const exec = c.action === 'exec';
+  const out = h('div', { class: 'aud-term-out' });
+  const inner = h(
+    'div',
+    { class: 'aud-term-inner' },
+    h('div', { class: 'aud-term-cmd' }, exec ? h('span', { class: 'aud-term-ps', 'aria-hidden': 'true' }, '$ ') : null, masked()),
+    out,
+  );
+  // 「复制输出」浮在右上角，不跟着内容滚动；悬停或聚焦这一步时出现，触屏上一直显示
+  const tools = h('span', { class: 'aud-term-tools' });
+  const box = h('div', { class: 'aud-term' }, h('div', { class: 'aud-term-scroll' }, inner), tools);
+  if (hasStored(c)) outputs.attach(c, { box, out, tools });
+  else if (exec) {
+    const note = { empty: t('没有输出'), expired: t('输出已过保留期限，清理掉了'), failed: t('输出没存上') }[c.exec_output];
+    if (note) out.append(h('div', { class: 'aud-term-note' }, note));
+  }
+  return box;
+}
+
+/** 任务里的一步：上面一行是时间、动作和结果，下面是命令和输出的代码块，再下面是被拒绝、出错的原因 */
+function renderStep(c, outputs) {
+  const res = describeOutcome(c);
+  const tone = res.tone ? `is-${res.tone}` : '';
+  const masked = () => withMasks(String(c.detail || ''));
+  const label = stepLabel(c.action);
+  return h(
+    'li',
+    { class: 'aud-step' },
+    h('span', { class: ['aud-mark', tone], 'aria-hidden': 'true' }),
+    h(
+      'div',
+      { class: 'aud-step-head' },
+      h('span', { class: 'aud-step-time' }, clock(c.ts)),
+      label ? h('span', { class: 'aud-step-kind' }, label) : null,
+      h('span', { class: ['aud-step-res', tone] }, res.text),
+    ),
+    h(
+      'div',
+      { class: 'aud-step-body' },
+      c.detail ? stepTerm(c, masked, outputs) : null,
+      res.error ? h('div', { class: ['aud-step-err', tone] }, res.error) : null,
+      res.note ? h('div', { class: 'aud-step-note' }, res.note) : null,
+    ),
+  );
+}
+
+/** 任务收起时列几步 */
+const STEPS_SHOWN = 10;
+
+function detailSteps(row, hooks) {
+  const outputs = runOutputs(row);
+  hooks.onOpen = () => outputs.start();
+  const { box, total } = kidList(row, {
+    render: (c) => renderStep(c, outputs),
+    shown: STEPS_SHOWN,
+    listTag: 'ol',
+    listClass: 'aud-steps',
+    boxClass: 'aud-steps-box',
+  });
+  if (!total) return block(t('步骤'), h('p', { class: 'aud-block-text' }, t('还没有步骤')));
+  const stored = (Array.isArray(row.commands) ? row.commands : []).some(hasStored);
+  return block(t('步骤'), [
+    box,
+    stored ? h('p', { class: 'aud-step-hint' }, t('输出按原样显示，没有打码。')) : null,
+  ], t('{n} 步', { n: runStats(row).steps }));
+}
+
+/** 自动结束的任务说明原因（时限见网关的 run.ts） */
+function runNote(row) {
+  const m = String(row.outcome || '').match(/ (idle|expired)$/);
+  if (!m) return null;
+  return m[1] === 'idle' ? t('空闲超过 {n} 分钟，自动结束', { n: 15 }) : t('超过 {n} 小时，自动结束', { n: 4 });
 }
 
 /** exec 留存的输出：只说状态，内容点了才取（每看一次网关记一条审计，展开一行时不能自动去取） */
@@ -266,21 +422,24 @@ function recordingNote(row) {
 }
 
 /** 展开的那一块：时间、身份、机器的全称，完整的内容和报错，能做的操作 */
-function renderDetail(row, env) {
+/** modal：画进弹窗时操作按钮不放在内容里，交给 hooks.actions 放进弹窗底部 */
+function renderDetail(row, env, hooks = {}, { modal = false } = {}) {
   const res = result(row);
   const shell = row.action === 'shell';
+  const run = row.action === 'run';
   const masked = () => withMasks(String(row.detail || ''));
   const machine = row.connection
     ? isGone(row.connection, env)
       ? [row.connection, h('span', { class: 'aud-gone' }, t('（已删除）'))]
       : h('a', { href: `#/machines/${encodeURIComponent(row.connection)}` }, row.connection)
     : null;
-  const who = isTokenActor(row.actor, env) ? t('令牌 {name}', { name: row.actor }) : row.actor || '-';
+  const who = actorNode(row.actor, env, '');
   const meta = [
     [t('时间'), formatTime(row.ts)],
-    shell && row.outcome !== 'started' ? [t('时长'), formatDuration(row.duration_ms)] : null,
+    (shell || run) && row.outcome !== 'started' ? [t('时长'), formatDuration(row.duration_ms)] : null,
     [t('身份'), who],
     [t('目标机器'), machine],
+    run && !modal ? [t('自述目的'), row.detail] : null,
   ].filter((x) => x && x[1] !== null && x[1] !== undefined && x[1] !== '');
 
   const blocks = [];
@@ -293,6 +452,9 @@ function renderDetail(row, env) {
       actions.push(actionBtn('eye', t('查看输出'), () => openExecOutput(row, masked)));
     }
     if (row.detail) actions.push(actionBtn('copy', t('复制命令'), () => copyText(String(row.detail))));
+  } else if (run) {
+    blocks.push(detailSteps(row, hooks));
+    if (runStats(row).steps || row.command_count) actions.push(actionBtn('play', t('回放'), () => openRunReplay(row)));
   } else if (!shell && row.detail) {
     blocks.push(block(t('详情'), h('pre', { class: 'aud-code' }, masked())));
   }
@@ -306,43 +468,77 @@ function renderDetail(row, env) {
     blocks.push(block(t('错误'), h('pre', { class: 'aud-code is-err' }, res.error)));
     actions.push(actionBtn('copy', t('复制错误'), () => copyText(res.error)));
   }
-  const recNote = recordingNote(row);
+  const recNote = recordingNote(row) || (run ? runNote(row) : null);
+  if (modal) hooks.actions = actions;
 
   return h(
     'div',
-    { class: 'aud-body' },
+    { class: ['aud-body', modal ? 'is-modal' : ''] },
     h(
       'dl',
       { class: 'aud-meta' },
       meta.map(([k, v]) => h('div', null, h('dt', null, k), h('dd', null, v))),
     ),
     blocks,
-    actions.length ? h('div', { class: 'aud-actions' }, actions) : null,
+    !modal && actions.length ? h('div', { class: 'aud-actions' }, actions) : null,
     recNote ? h('p', { class: 'aud-note' }, recNote) : null,
   );
 }
 
 // ---------- 一行 ----------
 
-/** opts.open：展开着的记录 id（Set），点一行时在这里加减，刷新后照样展开 */
+/**
+ * 任务的步骤多、代码块宽，点一行在弹窗里看详情，不在原地展开。
+ * 弹窗开着时这一行标成打开的样子；关掉后焦点回到这一行
+ */
+function openRunDetail(row, env, li) {
+  const hooks = {};
+  const body = renderDetail(row, env, hooks, { modal: true });
+  const actions = (hooks.actions || []).map((btn) => {
+    btn.classList.remove('btn-sm');
+    return btn;
+  });
+  if (actions[0]) actions[0].classList.add('aud-modal-lead');
+  li.classList.add('is-open');
+  const modal = openModal({
+    title: row.detail || t('任务'),
+    size: 'xl',
+    body,
+    footer: [...actions, h('button', { type: 'button', class: 'btn btn-secondary', onClick: () => modal.close() }, t('关闭'))],
+    onClose: () => li.classList.remove('is-open'),
+  });
+  hooks.onOpen?.();
+  return modal;
+}
+
+/** opts.open：展开着的记录 id（Set），点一行时在这里加减，刷新后照样展开。任务是弹窗，只在第一次画出来时打开一次 */
 function renderRow(row, env, opts) {
   const res = result(row);
   const tone = res.tone ? `is-${res.tone}` : '';
-  const open = opts.open.has(row.id);
+  const pop = row.action === 'run';
+  const open = !pop && opts.open.has(row.id);
   const bodyId = `aud-body-${row.id}`;
-  const body = collapsible(renderDetail(row, env), { open });
-  body.id = bodyId;
+  // 详情展开时才做的事（任务去取各步的输出）
+  const hooks = {};
+  const body = pop ? null : collapsible(renderDetail(row, env, hooks), { open });
+  if (body) body.id = bodyId;
+  if (open) hooks.onOpen?.();
   const head = h(
     'button',
     {
       type: 'button',
       class: 'aud-head',
-      'aria-expanded': String(open),
-      'aria-controls': bodyId,
+      ...(pop ? { 'aria-haspopup': 'dialog' } : { 'aria-expanded': String(open), 'aria-controls': bodyId }),
       onClick: () => {
+        if (pop) {
+          openRunDetail(row, env, li);
+          return;
+        }
         const next = !body.isOpen();
-        if (next) opts.open.add(row.id);
-        else opts.open.delete(row.id);
+        if (next) {
+          opts.open.add(row.id);
+          hooks.onOpen?.();
+        } else opts.open.delete(row.id);
         li.classList.toggle('is-open', next);
         head.setAttribute('aria-expanded', String(next));
         body.setOpen(next);
@@ -352,11 +548,22 @@ function renderRow(row, env, opts) {
     h('span', { class: ['aud-mark', tone], 'aria-hidden': 'true' }),
     h('span', { class: 'aud-text' }, title(row, env)),
     h('span', { class: ['aud-res', tone] }, res.text),
-    h('span', { class: 'aud-chev', 'aria-hidden': 'true' }, svgIcon('chevron', 14)),
+    pop ? null : h('span', { class: 'aud-chev', 'aria-hidden': 'true' }, svgIcon('chevron', 14)),
     whatLine(row),
   );
   // data-row-key：loadInto 刷新时靠它认出新增、变了的记录，让底色亮一下
-  const li = h('li', { class: ['aud-row', open ? 'is-open' : ''], dataset: { rowKey: row.id } }, head, body);
+  const li = h('li', { class: ['aud-row', open ? 'is-open' : '', pop ? 'is-pop' : ''], dataset: { rowKey: row.id } }, head, body);
+  // 从总览「最近失败」跳过来、地址栏带着这个任务：画完这一帧再打开，只开一次。
+  // 页面第一次画出来时列表可能还没挂到文档上，到时候按 id 找页面上的那一行
+  if (pop && opts.open.has(row.id)) {
+    opts.open.delete(row.id);
+    requestAnimationFrame(() => {
+      const shown = document.querySelector(`.aud-row[data-row-key="${row.id}"]`) || li;
+      // 先把焦点放到这一行上，关掉弹窗时回到这里
+      shown.querySelector('.aud-head')?.focus({ preventScroll: true });
+      openRunDetail(row, env, shown);
+    });
+  }
   return li;
 }
 

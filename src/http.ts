@@ -1,10 +1,34 @@
 import type { Env, Fail } from './env';
 import type { Actor } from './auth';
 import { validateName } from './policy';
-import { type AuditStarted, audit, auditFinish, auditStartRow, consumeTokenUse, jumpDependents, tokenLimitRow } from './db';
-import type { TokenScope } from './scope';
+import {
+  type AuditStarted,
+  audit,
+  auditFinish,
+  auditStartRow,
+  consumeTokenUse,
+  finishOverdueRuns,
+  finishRun,
+  getConn,
+  getRunState,
+  jumpDependents,
+  refreshRunSummary,
+  tokenLimitRow,
+} from './db';
+import { type TokenScope, scopeDenied } from './scope';
+import {
+  RUN_IDLE_MS,
+  RUN_MAX_MS,
+  RUN_MAX_STEPS,
+  parseRunOutcome,
+  runDeadline,
+  runOverdue,
+  runPurpose,
+  runRejects,
+} from './run';
 import type { UploadGrant } from './session';
 import { redactCommand } from './redact';
+import { JOB_ID_RE } from './jobbuf';
 
 export class HttpError extends Error {
   constructor(
@@ -38,7 +62,7 @@ async function chargeTokenUse(
   env: Env,
   ctx: ExecutionContext,
   actor: Actor,
-  e: { action: string; connection?: string; detail?: string },
+  e: { action: string; connection?: string; detail?: string; parentId?: number },
 ): Promise<void> {
   if (!actor.issued) return;
   const now = Date.now();
@@ -80,14 +104,15 @@ export function uploadGrantOf(actor: Actor): UploadGrant | undefined {
  * 执行结束后补上结果和耗时。客户端中途断开也至少留下“已开始”的记录。
  * 网页签发的 token 在写审计之前先占一次使用次数（chargeTokenUse）。
  * fn 会拿到刚写下的那条记录（id 和 ts）：exec 把它交给 Durable Object，留存输出时用。
+ * outcome 返回 null 表示结果由别处补上（后台命令开起来以后，结束时由 Durable Object 写）
  */
 export async function audited<T>(
   env: Env,
   ctx: ExecutionContext,
   actor: Actor,
-  e: { action: string; connection?: string; detail?: string },
+  e: { action: string; connection?: string; detail?: string; parentId?: number },
   fn: (started: AuditStarted) => Promise<T>,
-  outcome: (r: T) => string,
+  outcome: (r: T) => string | null,
 ): Promise<T> {
   await chargeTokenUse(env, ctx, actor, e);
   let started: AuditStarted;
@@ -99,15 +124,117 @@ export async function audited<T>(
   }
   const id = started.id;
   const t0 = Date.now();
+  const parentId = e.parentId;
+  // 挂在任务下面的步骤：结果出来时任务已经结束了（主动结束，或者这一步跑得比它久）的，把任务的汇总重算一遍
+  const finish = (o: string) => {
+    const done = auditFinish(env, id, o, Date.now() - t0);
+    ctx.waitUntil(parentId === undefined ? done : done.then(() => refreshRunSummary(env, parentId)));
+  };
   let r: T;
   try {
     r = await fn(started);
   } catch (err) {
-    ctx.waitUntil(auditFinish(env, id, `error: ${(err as Error)?.message ?? err}`, Date.now() - t0));
+    finish(`error: ${(err as Error)?.message ?? err}`);
     throw err;
   }
-  ctx.waitUntil(auditFinish(env, id, outcome(r), Date.now() - t0));
+  const o = outcome(r);
+  if (o !== null) finish(o);
   return r;
+}
+
+// ---------- 任务（见 run.ts） ----------
+
+/** 要挂进的任务（run 记录的 id），可选 */
+export function runParam(v: unknown): number | undefined {
+  return optInt(v, 'run', 1, Number.MAX_SAFE_INTEGER);
+}
+
+/**
+ * 这一步要挂进任务时先核对任务：不是这个身份开的、换了机器、已经结束或超时、步数满了都拒绝，
+ * 记一条失败审计，不会悄悄改成单独执行。在占次数、写 started 之前做：挂不进去的不碰机器，也不扣次数。
+ * 返回任务 id（没带任务时返回 undefined）
+ */
+export async function runParent(
+  env: Env,
+  ctx: ExecutionContext,
+  actor: Actor,
+  run: number | undefined,
+  e: { action: string; connection: string; detail?: string },
+): Promise<number | undefined> {
+  if (run === undefined) return undefined;
+  const now = Date.now();
+  const state = await getRunState(env, run);
+  const bad = runRejects(state, actor.name, e.connection, now, actor.issued?.createdAt);
+  if (!bad) return run;
+  // 过了自动结束时间还没收尾的，顺手写上汇总
+  if (state && state.action === 'run' && runOverdue(state, now)) {
+    ctx.waitUntil(finishRun(env, state, runDeadline(state).reason, now).catch((err) => console.error('run finish failed', run, (err as Error)?.message)));
+  }
+  ctx.waitUntil(audit(env, { actor: actor.name, ...e, outcome: `error ${bad.status}: ${bad.error}` }));
+  throw new HttpError(bad.status, bad.error);
+}
+
+/**
+ * 开一个任务：只写一条 run 记录（outcome=started，detail 是目的），不碰机器，不占次数。
+ * 机器要在令牌范围里、存在，次数没用完。同一个身份在这台机器上开过、已经过了自动结束时间的任务先收尾
+ */
+export async function openRun(
+  env: Env,
+  ctx: ExecutionContext,
+  actor: Actor,
+  connection: string,
+  purpose: string | undefined,
+): Promise<{ run: number; idleTimeoutMs: number; maxDurationMs: number; maxSteps: number }> {
+  // 目的是调用方随手写的一句话，和命令一样先打码再记
+  const e = { action: 'run', connection, detail: runPurpose(purpose === undefined ? undefined : redactCommand(purpose)) };
+  const reject = (status: number, error: string) => {
+    ctx.waitUntil(audit(env, { actor: actor.name, ...e, outcome: `error ${status}: ${error}` }));
+    return new HttpError(status, error);
+  };
+  const denied = scopeDenied(actor.scope, connection);
+  if (denied) throw reject(403, denied);
+  if (usesExhausted(actor)) throw reject(403, TOKEN_USES_EXHAUSTED);
+  if (!(await getConn(env, connection))) throw reject(404, `连接不存在: ${connection}`);
+  const now = Date.now();
+  await finishOverdueRuns(env, now, { actor: actor.name, connection }).catch((err) =>
+    console.error('run sweep failed', connection, (err as Error)?.message),
+  );
+  let id: number;
+  try {
+    id = (await auditStartRow(env, { actor: actor.name, ...e })).id;
+  } catch (err) {
+    console.error('audit start failed', 'run', (err as Error)?.message);
+    throw new HttpError(503, '审计日志写入失败，已拒绝开任务');
+  }
+  return { run: id, idleTimeoutMs: RUN_IDLE_MS, maxDurationMs: RUN_MAX_MS, maxSteps: RUN_MAX_STEPS };
+}
+
+/**
+ * 结束任务：按子记录写上步数、失败、被拒绝和时长。只能结束自己开的；已经结束的原样返回汇总。
+ * 过了自动结束时间才来结束的，按到期原因记（idle / expired）
+ */
+export async function endRun(
+  env: Env,
+  actor: Actor,
+  id: number,
+): Promise<{ run: number; steps: number; failed: number; denied: number; reason: string; durationMs: number | null }> {
+  const state = await getRunState(env, id);
+  const since = actor.issued?.createdAt;
+  if (!state || state.action !== 'run' || state.actor !== actor.name || (since !== undefined && state.ts < since)) {
+    throw new HttpError(404, '任务不存在，或者不是这个身份开的');
+  }
+  if (state.outcome === 'started') {
+    const now = Date.now();
+    await finishRun(env, state, runOverdue(state, now) ? runDeadline(state).reason : 'end', now);
+  }
+  const row = await env.DB.prepare('SELECT outcome, duration_ms FROM audit WHERE id = ?')
+    .bind(id)
+    .first<{ outcome: string | null; duration_ms: number | null }>();
+  const sum = parseRunOutcome(row?.outcome);
+  // 开任务时就被拒绝的那条记录也是 action=run，结果是 error …：它不是一个开起来过的任务
+  if (!sum && state.outcome !== 'started') throw new HttpError(404, '任务不存在，或者不是这个身份开的');
+  if (!sum) throw new HttpError(500, '任务的结果写不进去');
+  return { run: id, steps: sum.steps, failed: sum.failed, denied: sum.denied, reason: sum.reason, durationMs: row?.duration_ms ?? null };
 }
 
 export function fileIdParam(v: unknown): string {
@@ -150,6 +277,12 @@ export function connParam(v: unknown): string {
   const err = validateName(v);
   if (err) throw new HttpError(400, err);
   return v as string;
+}
+
+/** 后台命令的 id（POST /v1/jobs 返回的） */
+export function jobParam(v: unknown): string {
+  if (typeof v !== 'string' || !JOB_ID_RE.test(v)) throw new HttpError(400, 'job 必须是开后台命令时返回的 id');
+  return v;
 }
 
 export function strParam(v: unknown, field: string): string {

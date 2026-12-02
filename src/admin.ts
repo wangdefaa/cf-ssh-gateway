@@ -2,14 +2,20 @@
 import type { Env } from './env';
 import type { Actor } from './auth';
 import { ISSUED_TOKEN_RE } from './auth';
+import { diffActorAliases } from './aliases';
 import {
   ConnConflictError,
   ConflictError,
   InputError,
   ScopeGoneError,
   type AuditEntry,
+  type HostCaRow,
   type TokenRow,
+  deleteHostCa,
   deleteKey,
+  insertHostCa,
+  jumpDependents,
+  listHostCas,
   getConn,
   getExecAuditRow,
   getRecordingAuditRow,
@@ -26,7 +32,8 @@ import {
   updateToken,
   upsertConn,
 } from './db';
-import { b64urlEncode, randomId, signRecordingTicket, signTicket, tokenHash, verifyRecordingTicket } from './crypto';
+import { b64encode, b64urlEncode, randomId, signRecordingTicket, signTicket, tokenHash, verifyRecordingTicket } from './crypto';
+import { CertError, hostMatches, parseCaLine } from './sshcert';
 import { KEY_ALGORITHMS, type KeyRequest, isKeyAlgorithm } from './keys';
 import {
   type Settings,
@@ -40,6 +47,7 @@ import {
   setAuditRetention,
   setExecOutput,
   setExecOutputRetention,
+  setActorAliases,
   setRecording,
   switchLabel,
   validateSettingsPatch,
@@ -58,7 +66,7 @@ import {
   validateScopeInput,
   validateTokenLimits,
 } from './policy';
-import { isHostKeyType, normalizeFingerprint } from './hostkey';
+import { fingerprintOf, isHostKeyType, normalizeFingerprint } from './hostkey';
 import { networkBinding } from './network';
 import type { DraftParams } from './session';
 import { type TokenScope, scopeFromRow } from './scope';
@@ -82,6 +90,9 @@ import {
 const TICKET_TTL = 30_000;
 
 type Log = (e: Omit<AuditEntry, 'actor'>) => void;
+
+/** 用户名映射一次改动不超过这么多条时，每条各记一条审计 */
+const ALIAS_AUDIT_EACH = 10;
 
 function envTokenNames(env: Env): string[] {
   try {
@@ -276,7 +287,7 @@ async function draftParams(env: Env, b: Record<string, unknown>): Promise<DraftP
   const missing = await missingConns(env, input.jumpHosts);
   if (missing.length) throw new HttpError(400, `跳板机器不存在: ${missing.join('、')}`);
   if (input.network && !networkBinding(env, input.network)) {
-    throw new HttpError(400, `网络 ${input.network} 没有配置：wrangler.jsonc 的 vpc_networks 里没有这个绑定`);
+    throw new HttpError(400, `网络 ${input.network} 没有配置：当前 Worker 没有这个 VPC 绑定`);
   }
   return {
     name,
@@ -292,6 +303,7 @@ async function draftParams(env: Env, b: Record<string, unknown>): Promise<DraftP
           ? { privateKey: input.privateKey, ...(input.passphrase ? { passphrase: input.passphrase } : {}) }
           : undefined,
     keyId: input.keyId,
+    keyCert: input.keyCert,
     existing,
   };
 }
@@ -366,6 +378,73 @@ async function recordingTarget(
   return { id: row.id, ts: row.ts, connection: row.connection, status: row.recording };
 }
 
+function hostCaPublic(r: HostCaRow) {
+  return {
+    id: r.id,
+    name: r.name,
+    keyType: r.key_type,
+    publicKey: r.public_key,
+    fingerprint: r.fingerprint,
+    hosts: JSON.parse(r.hosts) as string[],
+    comment: r.comment,
+    addedAt: r.added_at,
+    addedBy: r.added_by,
+  };
+}
+
+function isHostCaId(v: unknown): v is string {
+  return typeof v === 'string' && /^hca_[A-Za-z0-9_-]{8,64}$/.test(v);
+}
+
+/** 主机 CA 负责的主机名单：OpenSSH 风格的通配，逗号分隔的字符串或数组都行 */
+function hostPatterns(v: unknown): string[] {
+  const list = typeof v === 'string' ? v.split(/[\s,]+/) : Array.isArray(v) ? v : null;
+  if (!list) throw new HttpError(400, 'hosts 必须是主机名通配的数组');
+  const out = [...new Set(list.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean))];
+  if (out.length > 32) throw new HttpError(400, 'hosts 最多 32 条');
+  for (const p of out) {
+    if (!/^[A-Za-z0-9._:*?-]{1,255}$/.test(p)) throw new HttpError(400, `hosts 里的 ${p.slice(0, 60)} 不对：只能有字母、数字、. _ : - 和通配符 * ?`);
+  }
+  return out;
+}
+
+/**
+ * 断开主机名能匹配上这些通配的机器的缓存连接和终端，连同把它们当跳板的机器。
+ * 一台断不掉不耽误别的，没断掉的再试一次；返回最后还是没断掉的机器名
+ */
+async function closeHostsMatching(env: Env, patterns: string[]): Promise<string[]> {
+  const { results } = await env.DB.prepare('SELECT name, host FROM connections').all<{ name: string; host: string }>();
+  const names = new Set<string>();
+  for (const r of results) {
+    if (!hostMatches(r.host, patterns)) continue;
+    names.add(r.name);
+    for (const d of await jumpDependents(env, r.name)) names.add(d);
+  }
+  const close = async (list: string[]): Promise<string[]> => {
+    const res = await Promise.allSettled(list.map((n) => stubFor(env, n).closeSession({ shells: true })));
+    return list.filter((_, i) => res[i].status === 'rejected');
+  };
+  const failed = await close([...names]);
+  return failed.length ? close(failed) : failed;
+}
+
+/**
+ * 测试连接并读取系统和架构（见 sysinfo.ts），审计记成一条 test。
+ * 管理员测试连接、保存机器后（后台）都走这里
+ */
+export function testWithSysinfo(env: Env, ctx: ExecutionContext, actor: Actor, connection: string, detail: string) {
+  return audited(
+    env,
+    ctx,
+    actor,
+    { action: 'test', connection, detail },
+    // 带上审计记录，结果由 Durable Object 补：保存机器后这一趟是在响应之后的后台跑的，
+    // 慢主机超过 Worker 后台任务的时限时，这边等不到结果，审计会一直停在 started
+    async (started) => await stubFor(env, connection).testConnection({ connection, scope: null, sysinfo: true, audit: started }),
+    () => null,
+  );
+}
+
 /** 处理 /v1/admin/ 下的新接口；不匹配返回 null。调用方已确认 actor 是管理员 */
 export async function adminRoute(
   req: Request,
@@ -416,7 +495,8 @@ export async function adminRoute(
   if (key === 'GET /v1/admin/settings') return Response.json(localizeSettings(await getSettings(env), reqLang(req, url)));
 
   if (key === 'PATCH /v1/admin/settings') {
-    const b = await readJson(req, 4 * 1024);
+    // 用户名映射整份提交，最多 100 条
+    const b = await readJson(req, 32 * 1024);
     const patch = validateSettingsPatch(b);
     if (typeof patch === 'string') throw new HttpError(400, patch);
     const before = await getSettings(env);
@@ -464,6 +544,26 @@ export async function adminRoute(
         outcome: 'ok',
       });
     }
+    if (patch.actorAliases !== undefined) {
+      const changes = diffActorAliases(before.actorAliases, patch.actorAliases);
+      if (changes.length) {
+        await setActorAliases(env, patch.actorAliases, actor.name);
+        // 一次改得多（脚本整份替换）时只记一条，免得一个请求写几十条审计
+        if (changes.length > ALIAS_AUDIT_EACH) {
+          log({ action: 'settings.update', detail: `身份别名：变更 ${changes.length} 条`, outcome: 'ok' });
+        } else {
+          for (const c of changes) {
+            const detail =
+              c.kind === 'add'
+                ? `身份别名：新增 ${c.identity} → ${c.name}`
+                : c.kind === 'remove'
+                  ? `身份别名：删除 ${c.identity}（原：${c.name}）`
+                  : `身份别名：${c.identity}：${c.before} → ${c.name}`;
+            log({ action: 'settings.update', detail, outcome: 'ok' });
+          }
+        }
+      }
+    }
     return Response.json(localizeSettings(await getSettings(env), reqLang(req, url)));
   }
 
@@ -485,6 +585,27 @@ export async function adminRoute(
       () => readExecOutputInDo(env, target),
       (r) => (r.ok ? 'ok' : r.status === 404 ? 'missing' : failOutcome(r)),
     );
+    if (!r.ok) return failResponse(r);
+    return new Response(r.body, {
+      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    });
+  }
+
+  // 任务里一步留存的输出：打开任务详情时直接显示每一步的输出，不记审计（每打开一次任务记一条太多，主人定的）。
+  // 只认挂在任务下面的命令；单独执行的命令还是走上面的 exec-output，每看一次记一条。只有管理身份能看（上面已经挡掉了令牌）
+  if (key === 'GET /v1/admin/audit/run-output') {
+    const sp = url.searchParams;
+    const run = intParam(sp.get('run'), 'run', 1, Number.MAX_SAFE_INTEGER);
+    const id = intParam(sp.get('id'), 'id', 1, Number.MAX_SAFE_INTEGER);
+    const row = await getExecAuditRow(env, id);
+    if (!row || row.action !== 'exec' || !row.connection || row.parent_id !== run) throw new HttpError(404, `没有这条命令记录: ${id}`);
+    // 上一级得是任务：终端会话里的命令也挂在父记录下面，不能借这个接口绕过 exec.output.view
+    const parent = await env.DB.prepare("SELECT 1 FROM audit WHERE id = ? AND action = 'run' AND parent_id IS NULL").bind(run).first();
+    if (!parent) throw new HttpError(404, `没有这个任务: ${run}`);
+    if (!hasStoredOutput(row.exec_output)) throw new HttpError(404, '这条记录没有保存输出');
+    if (!env.ARCHIVE) throw new HttpError(404, '未配置 R2 存储桶，无法查看命令输出');
+    if (row.ts < (await execOutputExpiredBefore(env))) throw new HttpError(404, '输出已经过了保留期限，被清理掉了');
+    const r = await readExecOutputInDo(env, { id: row.id, ts: row.ts, connection: row.connection });
     if (!r.ok) return failResponse(r);
     return new Response(r.body, {
       headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
@@ -750,6 +871,8 @@ export async function adminRoute(
     const nameErr = validateLabel(b.name, 'token 名');
     if (nameErr) throw new HttpError(400, nameErr);
     const name = b.name as string;
+    // 走 MCP 时的身份是「名字/mcp」，名字里带 / 会和别的令牌的 MCP 身份撞上
+    if (name.includes('/')) throw new HttpError(400, 'token 名不能包含 /');
     if (name === 'admin' || envTokenNames(env).includes(name)) {
       throw new HttpError(409, `名字 ${name} 已被管理 token 或 Worker Secret API_TOKENS 使用`);
     }
@@ -847,10 +970,94 @@ export async function adminRoute(
     return Response.json({ ok: true });
   }
 
+  // ---------- 主机 CA ----------
+  if (key === 'GET /v1/admin/host-cas') {
+    return Response.json((await listHostCas(env)).map(hostCaPublic));
+  }
+
+  if (key === 'POST /v1/admin/host-cas') {
+    const b = await readJson(req, 64 * 1024);
+    const nameErr = validateLabel(b.name, '名称');
+    if (nameErr) throw new HttpError(400, nameErr);
+    const name = b.name as string;
+    let parsed: ReturnType<typeof parseCaLine>;
+    try {
+      parsed = parseCaLine(strParam(b.publicKey, 'publicKey'));
+    } catch (e) {
+      if (e instanceof CertError) throw new HttpError(400, e.message);
+      throw e;
+    }
+    // 主机名单：请求里给了就用请求的，没给就用 @cert-authority 行里的。两种来源走同一套校验：
+    // 这里不支持 OpenSSH 的 !排除 和 [主机]:端口 写法，悄悄收下的话 CA 负责的范围会和管理员写的不一样
+    const rawHosts = b.hosts === undefined || b.hosts === null ? parsed.hosts : b.hosts;
+    const hosts = rawHosts === null ? null : hostPatterns(rawHosts);
+    if (!hosts || !hosts.length) throw new HttpError(400, 'hosts 必须写这把 CA 负责哪些主机（如 *.example.com、10.0.0.*，全部写 *）');
+    const publicKey = `${parsed.keyType} ${b64encode(parsed.key)}`;
+    const row = {
+      id: randomId('hca_'),
+      name,
+      key_type: parsed.keyType,
+      public_key: publicKey,
+      fingerprint: fingerprintOf(parsed.key),
+      hosts: JSON.stringify(hosts),
+      comment: parsed.comment,
+      added_at: Date.now(),
+      added_by: actor.name,
+    };
+    // 重复的先挡掉，不留一条失败的审计；并发登记由唯一约束兜底
+    if ((await listHostCas(env)).some((c) => c.name === name || c.fingerprint === row.fingerprint)) {
+      throw new HttpError(409, '同名的主机 CA、或者同一把 CA 公钥已经登记过了');
+    }
+    // 登记 CA 等于信任它签的所有主机，和登记指纹一样先审计再写
+    await audited(
+      env,
+      ctx,
+      actor,
+      { action: 'host-ca.add', detail: `${name} ${row.key_type} ${row.fingerprint} 负责 ${hosts.join(', ')}` },
+      async () => {
+        try {
+          await insertHostCa(env, row);
+        } catch (e) {
+          if (e instanceof InputError) throw new HttpError(409, e.message);
+          throw e;
+        }
+      },
+      () => 'ok',
+    );
+    return Response.json(hostCaPublic(row), { status: 201 });
+  }
+
+  const hostCaId =
+    req.method === 'DELETE' ? pathId(url.pathname, /^\/v1\/admin\/host-cas\/([^/]+)$/, isHostCaId, 'id 非法') : null;
+  if (hostCaId) {
+    const r = await deleteHostCa(env, hostCaId);
+    if (!r) {
+      log({ action: 'host-ca.delete', detail: hostCaId, outcome: 'missing' });
+      throw new HttpError(404, `主机 CA 不存在: ${hostCaId}`);
+    }
+    // 凭这把 CA 认下来的缓存连接一并断开（连同经它们的机器）。CA 已经删了、重试删除只会 404，
+    // 所以没断掉的要记进审计、告诉调用方：这些连接还开着，到空闲超时或终端关闭才断
+    let closeFailed: string[] | null;
+    try {
+      closeFailed = await closeHostsMatching(env, JSON.parse(r.hosts) as string[]);
+    } catch (e) {
+      console.error('host-ca delete: closing sessions failed', (e as Error)?.message);
+      closeFailed = null;
+    }
+    const left = closeFailed === null ? 'unknown' : String(closeFailed.length);
+    log({ action: 'host-ca.delete', detail: `${r.name} ${r.fingerprint}`, outcome: left === '0' ? 'ok' : `ok close-failed=${left}` });
+    return Response.json({ ok: true, ...(left === '0' ? {} : { closeFailed: closeFailed ?? [], closeIncomplete: true }) });
+  }
+
   // ---------- 测试连接 ----------
   if (key === 'POST /v1/admin/test') {
     const b = await readJson(req);
     const connection = connParam(b.connection);
+    // 顺带读系统和架构：要执行 uname -m、读文件，按「先审计再执行」先写 started
+    if (optBool(b.sysinfo, 'sysinfo')) {
+      const r = await testWithSysinfo(env, ctx, actor, connection, '测试连接并读取系统信息');
+      return r.ok ? Response.json(r) : failResponse(r);
+    }
     const t0 = Date.now();
     const r = await stubFor(env, connection).testConnection({ connection, scope: scopeOf(actor) });
     log({

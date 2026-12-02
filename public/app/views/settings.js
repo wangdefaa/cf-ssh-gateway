@@ -1,6 +1,8 @@
 // 设置页：审计记录的保留期限和归档（R2）、命令输出留存和终端录像。每一块是开关或下拉加一两行状态；
-// 归档文件的列表放在弹窗里。最后一块是 VPC 网络绑定，自己单独加载
+// 归档文件的列表放在弹窗里。再往下是用户名映射（Access 身份显示成什么名字）；最后一块是 VPC 网络绑定，自己单独加载
 
+import { actorLabel } from '../actor.js';
+import { setActorAliases } from '../aliases.js';
 import {
   downloadAuditArchive,
   getSettings,
@@ -31,6 +33,7 @@ import {
   svgIcon,
   tagList,
   toast,
+  withTip,
 } from '../dom.js';
 import { lang, locale, t } from '../i18n.js';
 import { animateHeight } from '../motion.js';
@@ -411,27 +414,20 @@ function vpcBlockedText(blocked) {
 /** 只读那一行旁边的说明：没开 Access、没配 Token 时说怎么配；别的原因不用说明 */
 function vpcBlockedTip(blocked) {
   if (blocked === 'no-access') {
-    return () => t('在网关前面套上 Cloudflare Access，从 Access 登录进来才能在这里改。步骤见「说明」页的 Cloudflare Access 一节。');
+    return () => t('需先为网关配置 Cloudflare Access 并从 Access 登录，见「说明」页。');
   }
   if (blocked !== 'no-api-token') return null;
-  return () => [
-    h('p', null, t('网关要一个 Cloudflare API Token：资源选「指定的 Workers」里的这一个 Worker，权限给 Individual Workers → Editor，再加 Account → Connectivity Directory → Bind。')),
-    h(
-      'p',
-      null,
-      richText(t('运行 {cmd} 填入 Token，再在 {config} 的 {vars} 里加上账号 ID {account}，重新部署。详见部署文档 {doc}。'), {
-        cmd: h('code', null, 'npx wrangler secret put CF_API_TOKEN'),
-        config: h('code', null, 'wrangler.jsonc'),
-        vars: h('code', null, 'vars'),
-        account: h('code', null, 'CF_ACCOUNT_ID'),
-        doc: h('code', null, lang === 'en' ? 'docs/en/deploy.md' : 'docs/deploy.md'),
-      }),
-    ),
-  ];
+  return () =>
+    richText(t('需配置 API Token（{perm}）为 {token}，并设置 {account}，见 {doc}。'), {
+      perm: 'Individual Workers → Editor + Connectivity Directory → Bind',
+      token: h('code', null, 'CF_API_TOKEN'),
+      account: h('code', null, 'CF_ACCOUNT_ID'),
+      doc: h('code', null, lang === 'en' ? 'docs/en/deploy.md' : 'docs/deploy.md'),
+    });
 }
 
 const vpcNameTip = () =>
-  t('名字是 VPC，或者 VPC_ 后面跟大写字母、数字、下划线，比如 VPC_HOME；机器表单里「经 VPC」选的就是它。保存后不能改名：机器凭据的密文绑定了网络名。');
+  t('填 VPC 或 VPC_ 开头的大写字母、数字、下划线（如 VPC_HOME）。保存后不可改名，因为机器凭据密文绑定了网络名。');
 
 const vpcTargetTip = () =>
   richText(t('整个账号网络写 {network}；只连一个虚拟网络写 {vnet}；也可以直接填隧道 ID。'), {
@@ -507,7 +503,7 @@ function vpcCard(ctx, first) {
   const warnEl = h(
     'p',
     { class: 'field-hint is-warn' },
-    t('这个功能要让网关拿着能修改 Worker 的 Cloudflare API Token，只在开了 Cloudflare Access 时能用。'),
+    t('此功能需要网关持有可改 Worker 的 API Token，仅在开启 Cloudflare Access 后可用。'),
   );
 
   // ---- 只读的原因、列表 ----
@@ -635,7 +631,7 @@ function vpcCard(ctx, first) {
         { class: 'label-with-tip' },
         h('h2', { class: 'card-title' }, t('VPC 网络')),
         infoTip(() =>
-          t('网关经 Cloudflare Tunnel 连内网机器用的网络（Workers VPC 绑定）。保存后网关会部署一个新版本，几秒后生效，已经开着的终端不受影响。这里只管 VPC 网络，Worker 的别的绑定不动。'),
+          t('经 Cloudflare Tunnel 连内网用的 Workers VPC 绑定。保存会发布新版本，几秒后生效，已打开的终端和缓存连接可能断开；其他绑定原样保留。'),
         ),
       ),
       h('div', { class: 'vpc-head-side' }, refreshBtn),
@@ -785,7 +781,7 @@ function vpcCard(ctx, first) {
         { dataset: { label: t('目标') } },
         r.target
           ? h('span', { class: 'vpc-target', tabindex: '0', dataset: { tip: r.target } }, targetText(r.target))
-          : h('span', { class: 'text-subtle', tabindex: '0', dataset: { tip: t('网关没读到 Cloudflare 上的设置，不知道目标') } }, '—'),
+          : h('span', { class: 'text-subtle', tabindex: '0', dataset: { tip: t('当前只读，未从 Cloudflare 读取目标') } }, '—'),
       ),
       h(
         'td',
@@ -873,7 +869,7 @@ function vpcCard(ctx, first) {
     clear(appliedEl);
     const la = vpc.lastApplied;
     if (la && la.at) {
-      appliedEl.append(t('{time}，{by}', { time: formatTime(la.at), by: la.by || '-' }));
+      appliedEl.append(...richText(t('{time}，{by}', { time: formatTime(la.at) }), { by: la.by ? actorLabel(la.by) : '-' }));
       if (la.versionId) {
         // 版本 id 悬停看全，wrangler rollback 用得上
         const ver = (id) => h('span', { class: 'mono', tabindex: '0', dataset: { tip: id } }, shortId(id));
@@ -1007,7 +1003,7 @@ function vpcCard(ctx, first) {
         h(
           'p',
           { class: 'confirm-message' },
-          t('换目标等于换了一个网络：用它的机器之后会连到新目标那边。已登记的主机指纹会拦住连错的机器，指纹对不上就拒绝连接。'),
+          t('修改目标会切换底层网络，使用该网络的机器将连向新目标；已登记的主机指纹仍会拦截错连。'),
         ),
         r.machines.length
           ? h(
@@ -1113,6 +1109,10 @@ function vpcCard(ctx, first) {
     lock: refreshBtn,
   });
   reload();
+  // 用户名映射改了：「上次应用」里的身份跟着换
+  card.repaint = () => {
+    if (vpc) paint({ animate: false });
+  };
   return card;
 }
 
@@ -1163,7 +1163,18 @@ export function renderSettings(container, ctx) {
     s.archiveBucket &&
     (s.execOutput || recordingOn(s) || outputEverOn || s.execOutputLastPrune !== null || recordingPrune(s) !== null);
 
-  const controls = [retentionSelect, outputSelect, outputPurgeBtn];
+  // ---------- 身份别名 ----------
+  const aliasWrap = h('div', null);
+  const aliasAddBtn = h(
+    'button',
+    { type: 'button', class: 'btn btn-secondary btn-sm', 'data-alias-action': 'add', onClick: () => openAliasModal(null) },
+    svgIcon('plus', 14),
+    t('添加别名'),
+  );
+  const aliasList = () => (Array.isArray(settings?.actorAliases) ? settings.actorAliases : []);
+  let vpcSection = null;
+
+  const controls = [retentionSelect, outputSelect, outputPurgeBtn, aliasAddBtn];
   function lock(on) {
     saving = on;
     for (const el of controls) el.disabled = on;
@@ -1216,7 +1227,11 @@ export function renderSettings(container, ctx) {
     const s = settings;
     fillSelect(retentionSelect, RETENTION_PRESETS, s.auditRetentionDays, 90, true);
     renderLastPrune(pruneEl, s);
-    if (s.updatedAt) changedEl.replaceChildren(...withTime(t('{time}，{by}', { by: s.updatedBy || '-' }), s.updatedAt));
+    if (s.updatedAt) {
+      changedEl.replaceChildren(
+        ...richText(t('{time}，{by}'), { time: stamp(s.updatedAt), by: s.updatedBy ? actorLabel(s.updatedBy) : '-' }),
+      );
+    }
     else changedEl.textContent = t('没改过（默认 90 天）');
 
     archiveSwitch.set(s.archiveBucket && s.auditArchive);
@@ -1229,7 +1244,164 @@ export function renderSettings(container, ctx) {
     renderOutputPrune(outputPruneEl, s.execOutputLastPrune);
     renderOutputPrune(recordingPruneEl, recordingPrune(s), true);
     if (outputRetentionBox) outputRetentionBox.setOpen(outputRetentionVisible(s));
+    paintAliases();
     lock(saving);
+  }
+
+  function paintAliases() {
+    const list = aliasList();
+    aliasWrap.replaceChildren(
+      list.length
+        ? h(
+            'div',
+            { class: 'table-wrap' },
+            h(
+              'table',
+              { class: 'data-table alias-table' },
+              h(
+                'thead',
+                null,
+                h(
+                  'tr',
+                  null,
+                  h('th', null, t('身份')),
+                  h('th', null, t('显示名')),
+                  h('th', { class: 'cell-actions' }, h('span', { class: 'sr-only' }, t('操作'))),
+                ),
+              ),
+              h(
+                'tbody',
+                null,
+                list.map((a) =>
+                  h(
+                    'tr',
+                    { dataset: { rowKey: a.identity } },
+                    h('td', { dataset: { label: t('身份') }, class: 'mono alias-identity' }, a.identity),
+                    h('td', { dataset: { label: t('显示名') }, class: 'alias-name' }, a.name),
+                    h(
+                      'td',
+                      { class: 'cell-actions' },
+                      h(
+                        'div',
+                        { class: 'row-actions' },
+                        iconButton('edit', t('编辑'), () => openAliasModal(a)),
+                        iconButton('trash', t('删除'), () => removeAlias(a), { tone: 'danger' }),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          )
+        : renderEmpty(t('还没有身份别名'), null, null, 'token'),
+    );
+  }
+
+  /** 整份提交用户名映射。存好以后页面上的身份当场按新的显示（侧边栏里自己的名字、这一页上的「谁改的」） */
+  async function putAliases(next) {
+    settings = await updateSettings({ actorAliases: next });
+    setActorAliases(settings.actorAliases);
+    if (!ctx.isCurrent()) return;
+    ctx.refreshUser?.();
+    paint();
+    vpcSection?.repaint?.();
+  }
+
+  /** 添加（entry 为 null）或修改一条映射；网关的校验报错留在弹窗里 */
+  function openAliasModal(entry) {
+    const errBox = alertSlot();
+    const idInput = h('input', {
+      id: 'alias-identity',
+      type: 'text',
+      class: 'input mono',
+      placeholder: 'alice@example.com',
+      autocomplete: 'off',
+      autocapitalize: 'off',
+      spellcheck: 'false',
+      maxlength: '128',
+    });
+    const nameInput = h('input', {
+      id: 'alias-name',
+      type: 'text',
+      class: 'input',
+      placeholder: t('例如 小王、CI'),
+      autocomplete: 'off',
+      maxlength: '32',
+    });
+    const mine = ctx.user?.sso && typeof ctx.user.name === 'string' ? ctx.user.name.toLowerCase() : '';
+    if (entry) {
+      idInput.value = entry.identity;
+      nameInput.value = entry.name;
+    } else if (mine && !aliasList().some((a) => a.identity === mine)) {
+      // 自己是经 Access 登录的、还没起过名字：先把自己的邮箱填上
+      idInput.value = mine;
+    }
+    const submitBtn = h('button', { type: 'submit', class: 'btn btn-primary' }, t('保存'));
+    const cancelBtn = h('button', { type: 'button', class: 'btn btn-secondary', onClick: () => modal.close() }, t('取消'));
+    const form = h(
+      'form',
+      {
+        class: 'stack-md',
+        novalidate: true,
+        onSubmit: async (e) => {
+          e.preventDefault();
+          const identity = idInput.value.trim().toLowerCase();
+          const name = nameInput.value.trim();
+          if (!identity || !name) {
+            errBox.show(t('身份和显示名都要填'));
+            return;
+          }
+          const rest = aliasList().filter((a) => a.identity !== entry?.identity);
+          if (rest.some((a) => a.identity === identity)) {
+            errBox.show(t('{identity} 已有别名，请直接编辑原条目', { identity }));
+            return;
+          }
+          modal.setBusy(true);
+          cancelBtn.disabled = true;
+          const done = busyAfter(submitBtn, t('保存中…'));
+          try {
+            await putAliases([...rest, { identity, name }]);
+            await done();
+            modal.close();
+            toast(t('已设置：{identity} → {name}', { identity, name }), 'success');
+          } catch (err) {
+            await done();
+            errBox.show(err?.message || t('保存失败'));
+          } finally {
+            modal.setBusy(false);
+            cancelBtn.disabled = false;
+          }
+        },
+      },
+      errBox,
+      h(
+        'div',
+        { class: 'field' },
+        withTip(
+          h('label', { class: 'field-label', for: 'alias-identity' }, t('身份')),
+          t('Cloudflare Access 邮箱，或以 .access 结尾的服务令牌 ID（审计页悬停 Access 标签可查看），不区分大小写。'),
+        ),
+        idInput,
+      ),
+      h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'alias-name' }, t('显示名')), nameInput),
+      h('div', { class: 'row-actions', style: { justifyContent: 'flex-end' } }, cancelBtn, submitBtn),
+    );
+    const modal = openModal({ title: entry ? t('修改身份别名') : t('添加身份别名'), body: form, size: 'md' });
+    (idInput.value ? nameInput : idInput).focus();
+  }
+
+  async function removeAlias(a) {
+    await confirmModal({
+      title: t('删除身份别名'),
+      message: t('删除后恢复显示原始身份。'),
+      detail: `${a.identity} → ${a.name}`,
+      confirmText: t('确认删除'),
+      danger: true,
+      onConfirm: async () => {
+        await putAliases(aliasList().filter((x) => x.identity !== a.identity));
+        toast(t('已删除 {identity} 的别名', { identity: a.identity }), 'success');
+      },
+    });
   }
 
   async function onRetentionChange() {
@@ -1364,22 +1536,15 @@ export function renderSettings(container, ctx) {
   /** 终端录像那一行的说明 */
   function recordingTipText() {
     if (!settings.archiveBucket) {
-      return bucketNote(
-        t('未配置 R2 桶，不能录制终端。要启用录像，请在 {config} 中配置 {r2}（绑定名 {binding}），建桶后重新部署，详见部署文档 {doc}。'),
-      );
+      return bucketNote(t('未绑定 R2 桶 {binding}。请在 {config} 中配置 {r2} 并重新部署（见 {doc}）。'));
     }
     const max = Number(settings.recordingMaxBytes) > 0 ? Number(settings.recordingMaxBytes) : 8 * 1024 * 1024;
     return [
+      h('p', null, t('启用后录制之后新开的网页终端输出和窗口变化（不录按键），在审计页回放。')),
       h(
         'p',
         null,
-        t('启用后，网页终端里显示的内容（输出和窗口大小变化）加密存进 R2 桶，在审计页的终端记录上点「回放」。只对之后打开的终端生效。'),
-      ),
-      h('p', null, t('不录键盘输入，输入的命令照旧记在审计里。命令面板、cfssh、MCP 的命令不算终端，它们的输出由上面的开关管。')),
-      h(
-        'p',
-        null,
-        t('录像按原样保存，不打码，屏幕上出现过的密码、密钥都在里面。一个终端最多存压缩后 {size}，超过的后面不再录，终端照常能用。', {
+        t('仅管理员可见，每次打开记审计；单段上限压缩后 {size}，超限或写入失败不影响终端使用。', {
           size: formatBytes(max).replace('.0 ', ' '),
         }),
       ),
@@ -1400,7 +1565,7 @@ export function renderSettings(container, ctx) {
         settingRow(t('保留期限'), retentionSelect, {
           labelFor: 'set-retention',
           tip: () =>
-            t('每天北京时间 03:00 清理超过期限的记录，终端会话里记下的命令一起清理。每天最多处理 {n} 条，积压多的分几天完成，免得占满免费版的数据库写入额度。', {
+            t('每天北京时间 03:00 清理超期记录（含终端子记录），单次最多 {n} 条，积压分日清理。', {
               n: settings.auditPruneMax,
             }),
         }),
@@ -1409,9 +1574,7 @@ export function renderSettings(container, ctx) {
           tip: () =>
             settings.archiveBucket
               ? t('启用时，清理前先把超过期限的记录压缩存进 R2 桶，存好了再从数据库删除；停用时直接删除。')
-              : bucketNote(
-                  t('未配置 R2 桶，清理时会直接删除超期审计记录。要开启归档，请在 {config} 中配置 {r2}（绑定名 {binding}），建桶后重新部署，详见部署文档 {doc}。'),
-                ),
+              : bucketNote(t('未绑定 R2 桶 {binding}。请在 {config} 中配置 {r2} 并重新部署（见 {doc}）。')),
           note: s.archiveBucket ? null : h('p', { class: 'field-hint' }, t('未配置 R2 桶，超期记录直接删除。')),
         }),
         h(
@@ -1451,23 +1614,17 @@ export function renderSettings(container, ctx) {
         tip: () =>
           settings.archiveBucket
             ? [
+                h('p', null, t('启用后加密保存命令面板、cfssh 和 MCP 执行的 stdout / stderr，在审计页查看（不含终端和文件传输）。')),
                 h(
                   'p',
                   null,
-                  t('启用后，命令面板、cfssh 和 MCP 执行的命令，输出（stdout 和 stderr）加密存进 R2 桶，在审计页的记录上点「查看输出」。网页终端由下面的「录制网页终端」管，文件传输不保存。'),
-                ),
-                h(
-                  'p',
-                  null,
-                  t('输出按原样保存，不打码，里面可能有密码、密钥之类的内容。只有管理员能看，每次查看都记审计。一条命令最多存压缩后 {size}，超过的只留开头和结尾。', {
+                  t('仅管理员可见，每次查看记审计；单条上限压缩后 {size}，超限仅留头尾。', {
                     // 256.0 KiB 写成 256 KiB
                     size: formatBytes(settings.execOutputMaxBytes).replace('.0 ', ' '),
                   }),
                 ),
               ]
-            : bucketNote(
-                t('未配置 R2 桶，不能保存命令输出。要启用留存，请在 {config} 中配置 {r2}（绑定名 {binding}），建桶后重新部署，详见部署文档 {doc}。'),
-              ),
+            : bucketNote(t('未绑定 R2 桶 {binding}。请在 {config} 中配置 {r2} 并重新部署（见 {doc}）。')),
         // 输出不打码这一点要一直看得见
         note: s.archiveBucket ? h('p', { class: 'field-hint is-warn' }, t('输出不打码，可能带着密码和密钥。')) : null,
       }),
@@ -1489,10 +1646,25 @@ export function renderSettings(container, ctx) {
       outputBody,
     );
 
+    const aliasCard = h(
+      'section',
+      { class: 'card alias-card', id: 'settings-aliases' },
+      h(
+        'div',
+        { class: 'card-header' },
+        withTip(
+          h('h2', { class: 'card-title' }, t('身份别名')),
+          t('把 Cloudflare Access 邮箱或服务令牌 ID 显示为易读的名称，悬停可看原身份；仅影响页面展示，审计、筛选和导出保留原值。'),
+        ),
+        aliasAddBtn,
+      ),
+      aliasWrap,
+    );
+
     paint();
-    const vpcSection = vpcCard(ctx, vpcFirst);
+    vpcSection = vpcCard(ctx, vpcFirst);
     vpcFirst = null;
-    return h('div', { class: 'stack-lg settings-stack' }, auditCard, outputCard, vpcSection);
+    return h('div', { class: 'stack-lg settings-stack' }, auditCard, outputCard, aliasCard, vpcSection);
   }
 
   loadInto(wrap, {

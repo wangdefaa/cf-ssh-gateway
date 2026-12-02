@@ -208,9 +208,10 @@ export async function collectAuditRows({
     const page = await fetchPage({ before: cursor, limit: pageSize });
     for (const r of page) {
       if (rows.length >= max) return result({ truncated: true });
-      const { commands, command_count: count, ...top } = r;
+      const { commands, command_count: count, run: _stats, ...top } = r;
       rows.push(top);
-      if (r.action !== 'shell' || !(count > 0)) continue;
+      // 终端会话里敲的命令、任务里的每一步都跟在后面
+      if ((r.action !== 'shell' && r.action !== 'run') || !(count > 0)) continue;
       const embedded = Array.isArray(commands) ? commands : [];
       let kids;
       if (embedded.length >= count) {
@@ -218,11 +219,11 @@ export async function collectAuditRows({
           id: c.id,
           ts: c.ts,
           actor: r.actor,
-          action: 'shell.cmd',
+          action: c.action || 'shell.cmd',
           connection: r.connection,
           detail: c.detail,
           outcome: c.outcome,
-          duration_ms: null,
+          duration_ms: c.duration_ms ?? null,
           parent_id: r.id,
         }));
       } else {

@@ -23,6 +23,7 @@ import {
   svgIcon,
   swapContent,
   toast,
+  withTip,
 } from '../dom.js';
 import { sshKeygenCommand } from '../hostkey.js';
 import { t } from '../i18n.js';
@@ -57,7 +58,9 @@ export function renderMachineForm(container, ctx, { mode }) {
   const editName = isEdit ? ctx.params.name : '';
 
   const pageWrap = h('div', { class: 'stack-md' });
-  const backHref = isEdit ? `#/machines/${encodeURIComponent(editName)}` : '#/machines';
+  // 从列表点进来的编辑（from=list）：返回、取消、保存后都回列表；从详情页进来的回详情页
+  const fromList = isEdit && ctx.query?.get('from') === 'list';
+  const backHref = isEdit && !fromList ? `#/machines/${encodeURIComponent(editName)}` : '#/machines';
 
   pageWrap.appendChild(
     h(
@@ -66,7 +69,7 @@ export function renderMachineForm(container, ctx, { mode }) {
       h(
         'div',
         { class: 'page-title-wrap' },
-        h('a', { href: backHref, class: 'page-back' }, svgIcon('arrowLeft', 14), isEdit ? editName : t('机器')),
+        h('a', { href: backHref, class: 'page-back' }, svgIcon('arrowLeft', 14), isEdit && !fromList ? editName : t('机器')),
         h('h1', { class: 'page-title' }, isEdit ? t('编辑') : t('新增机器')),
       ),
     ),
@@ -115,6 +118,8 @@ export function renderMachineForm(container, ctx, { mode }) {
       : 'password';
 
     let authMode = originalMode;
+    // 密钥库的密钥怎么用：直接登录，或者当用户 CA 每次签一张短期证书登录
+    let keyUse = existing && existing.keyCert ? 'cert' : 'direct';
     let expectedUpdatedAt = isEdit && existing ? (existing.updatedAt ?? null) : null;
     let saving = false;
     let testingDraft = false;
@@ -374,18 +379,14 @@ export function renderMachineForm(container, ctx, { mode }) {
 
     /** 连接方式的说明：经跳板、经 VPC 各一段；没配 VPC 网络时再说怎么配 */
     const connModeTip = () => [
-      h('p', null, t('经跳板：主机地址按最后一台跳板那边的网络填，比如内网地址。每台跳板用它自己的凭据和指纹记录；跳板自己配的跳板不生效。')),
-      h(
-        'p',
-        null,
-        t('经 VPC：经 Cloudflare Tunnel（Workers VPC）连到隧道那头的网络，主机地址按那边的网络填，比如内网地址，或者 127.0.0.1（连接器所在的机器）。'),
-      ),
+      h('p', null, t('经跳板：主机地址按最后一级跳板的网络填；各跳板用各自凭据和指纹，跳板自身的跳板不递归。')),
+      h('p', null, t('经 VPC：经 Cloudflare Tunnel 连内网，地址按连接器一侧填（含连接器本机 127.0.0.1）。')),
       networks.length
         ? null
         : h(
             'p',
             null,
-            richText(t('还没配置 VPC 网络：在 {config} 的 {key} 里加绑定，重新部署后才能选，见部署文档。'), {
+            richText(t('还没配置 VPC 网络：在 {config} 的 {key} 加绑定，或在设置页配置（需开启 Access）。'), {
               config: h('code', null, 'wrangler.jsonc'),
               key: h('code', null, 'vpc_networks'),
             }),
@@ -477,7 +478,7 @@ export function renderMachineForm(container, ctx, { mode }) {
         const reader = new FileReader();
         reader.onload = () => {
           privKeyInput.value = String(reader.result || '');
-          fileStatus.textContent = t('已读取本地文件：{name}（仅填充到文本框，不上传文件）', { name: file.name });
+          fileStatus.textContent = t('已读取 {name}（仅填入文本框）', { name: file.name });
         };
         reader.onerror = () => {
           toast(t('读取本地私钥文件失败'), 'error');
@@ -600,7 +601,7 @@ export function renderMachineForm(container, ctx, { mode }) {
     const usedAsJumpBy = existing && Array.isArray(existing.usedAsJumpBy) ? existing.usedAsJumpBy : [];
     const jumpTargetWarnBox = alertSlot({
       tone: 'warning',
-      content: t('这台机器是 {machines} 的跳板。改了主机、端口、用户名或网络，它们用密码或粘贴私钥登录的，要重新填写凭据（用密钥库的不受影响）。', {
+      content: t('这台机器正被 {machines} 用作跳板；修改主机、端口、用户名或网络会使其中非密钥库凭据失效，需重填。', {
         machines: usedAsJumpBy.join(t('、')),
       }),
     });
@@ -751,7 +752,38 @@ export function renderMachineForm(container, ctx, { mode }) {
         ),
         errorSlot('keyId'),
       ),
+      h(
+        'div',
+        { class: 'field' },
+        withTip(
+          h('div', { class: 'field-label' }, t('登录方式')),
+          t('每次连接用该密钥签一张 5 分钟有效的用户证书（仅限当前用户名）。目标机在 sshd_config 配置 TrustedUserCAKeys 指向此公钥即可，无需 authorized_keys。'),
+        ),
+        h(
+          'div',
+          { class: 'radio-group' },
+          makeKeyUseRadio('direct', t('直接用这把密钥')),
+          makeKeyUseRadio('cert', t('签发短期证书')),
+        ),
+      ),
     );
+
+    function makeKeyUseRadio(value, label) {
+      return h(
+        'label',
+        { class: 'radio-pill' },
+        h('input', {
+          type: 'radio',
+          name: 'keyUse',
+          value,
+          checked: keyUse === value,
+          onChange: () => {
+            keyUse = value;
+          },
+        }),
+        label,
+      );
+    }
 
     const privKeySection = h(
       'div',
@@ -947,6 +979,7 @@ export function renderMachineForm(container, ctx, { mode }) {
         } else if (!isEdit || kid !== existing.keyId || modeChanged) {
           payload.keyId = kid;
         }
+        payload.keyCert = keyUse === 'cert';
       } else if (authMode === 'privateKey') {
         const pk = privKeyInput.value.trim();
         const pp = passphraseInput.value;
@@ -1312,7 +1345,7 @@ export function renderMachineForm(container, ctx, { mode }) {
           );
         }
         if (created) ctx.markJustCreated(name);
-        ctx.navigate(`#/machines/${encodeURIComponent(name)}`);
+        ctx.navigate(fromList ? '#/machines' : `#/machines/${encodeURIComponent(name)}`);
       } catch (err) {
         await done();
         if (!ctx.isCurrent()) return;
@@ -1473,18 +1506,14 @@ export function renderMachineForm(container, ctx, { mode }) {
         h(
           'div',
           { class: 'stack-sm' },
-          h(
-            'div',
-            { class: 'field-label label-with-tip' },
-            t('提权'),
-            infoTip(t('存在这里的密码，能在这台机器上执行命令的人（包括令牌）都有办法截获。优先给这个账号配免密 sudo 规则。')),
-          ),
+          h('div', { class: 'field-label' }, t('提权')),
           h(
             'div',
             { class: 'radio-group' },
             makePrivRadio(false, t('不允许')),
             makePrivRadio(true, t('允许 sudo 和 su')),
           ),
+          h('p', { class: 'field-hint is-warn' }, t('能在这台机器跑命令的人（含令牌）都可能截获保存的提权密码，优先配免密 sudo。')),
           privTargetWarnBox,
           privBox,
         ),

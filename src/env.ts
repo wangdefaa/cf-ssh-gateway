@@ -68,6 +68,10 @@ export interface ConnRow {
   /** 只用于显示：是否保存了 sudo / su 密码 */
   sudo_pw_set: number;
   su_pw_set: number;
+  /** 1：key_id 的密钥当用户 CA，每次连接签一张短期证书登录（见 sshcert.ts） */
+  key_cert: number;
+  /** 测试连接时读到的系统和架构（JSON，见 sysinfo.ts），NULL 是还没读过 */
+  sysinfo: string | null;
 }
 
 /** 提权密码（解密后） */

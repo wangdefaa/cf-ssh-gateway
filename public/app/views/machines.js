@@ -1,6 +1,7 @@
 // 机器列表页
 
-import { deleteConnection, listConnections, listKnownHosts } from '../api.js';
+import { deleteConnection, listConnections, listHostCas, listKnownHosts } from '../api.js';
+import { hostCaFor } from '../hostkey.js';
 import {
   clear,
   confirmModal,
@@ -16,6 +17,14 @@ import {
   toast,
 } from '../dom.js';
 import { locale, t } from '../i18n.js';
+import { osIcon, sysinfoText } from '../os-icons.js';
+
+/** 名字前的系统图标，悬停看系统和架构。没读过系统的不放 */
+function osMark(conn) {
+  const icon = conn.sysinfo && conn.sysinfo.os ? osIcon(conn.sysinfo.os, 14) : null;
+  if (!icon) return null;
+  return h('span', { class: 'os-mark', dataset: { tip: sysinfoText(conn.sysinfo) } }, icon);
+}
 
 function authNode(conn) {
   if (conn.authType === 'password') return h('span', { class: 'with-icon' }, svgIcon('lock', 14), t('密码'));
@@ -30,6 +39,7 @@ export function renderMachines(container, ctx) {
 
   let allConnections = [];
   let knownHostSet = new Set();
+  let hostCas = [];
   let searchQuery = '';
   let selectedGroup = '__all__';
   const paging = pageState();
@@ -156,13 +166,16 @@ export function renderMachines(container, ctx) {
     });
   }
 
+  const caOf = (c) => hostCaFor(c.host, hostCas);
+
   function renderMachineRow(c) {
     const isKnown = knownHostSet.has(hostPortKey(c.host, c.port));
     const wl = c.commandWhitelist?.length || 0;
     const bl = c.commandBlacklist?.length || 0;
     const hops = Array.isArray(c.jumpHosts) ? c.jumpHosts : [];
     const detailHref = `#/machines/${encodeURIComponent(c.name)}`;
-    const editHref = `#/machines/${encodeURIComponent(c.name)}/edit`;
+    // 从列表进编辑页：取消、保存后回到列表，不去详情页
+    const editHref = `#/machines/${encodeURIComponent(c.name)}/edit?from=list`;
 
     const policyNodes = [];
     if (wl) policyNodes.push(h('span', { class: 'tag' }, t('白名单 {n}', { n: wl })));
@@ -183,7 +196,7 @@ export function renderMachines(container, ctx) {
               'span',
               {
                 class: 'tag jump-tag',
-                dataset: { tip: t('网关 → 隧道 {network} → {target}', { network: c.network, target: `${c.host}:${c.port}` }) },
+                dataset: { tip: t('经 VPC 网络 {network} → {target}', { network: c.network, target: `${c.host}:${c.port}` }) },
               },
               t('经网络 {network}', { network: c.network }),
             )
@@ -195,7 +208,7 @@ export function renderMachines(container, ctx) {
       h(
         'td',
         { dataset: { label: t('名称') }, class: 'cell-name' },
-        h('a', { href: detailHref, class: 'machine-name-link' }, c.name),
+        h('a', { href: detailHref, class: 'machine-name-link' }, osMark(c), c.name),
         c.tags && c.tags.length > 0
           ? tagList(c.tags, (tag) => h('span', { class: 'tag' }, tag))
           : null,
@@ -211,7 +224,13 @@ export function renderMachines(container, ctx) {
         { dataset: { label: t('主机公钥') } },
         isKnown
           ? h('span', { class: 'badge badge-success' }, t('已登记'))
-          : h('a', { class: 'badge badge-warning', href: detailHref }, t('未登记')),
+          : caOf(c)
+            ? h(
+                'span',
+                { class: 'badge badge-neutral', dataset: { tip: t('没登记指纹，主机出示 {ca} 签发的证书时可以连', { ca: caOf(c).name }) } },
+                t('主机 CA'),
+              )
+            : h('a', { class: 'badge badge-warning', href: detailHref }, t('未登记')),
       ),
       h(
         'td',
@@ -359,9 +378,10 @@ export function renderMachines(container, ctx) {
 
   // 刷新时旧列表留着，新数据回来直接换进去
   const loadData = loadInto(listWrap, {
-    load: () => Promise.all([listConnections(), listKnownHosts()]),
-    render: ([conns, known]) => {
+    load: () => Promise.all([listConnections(), listKnownHosts(), listHostCas().catch(() => [])]),
+    render: ([conns, known, cas]) => {
       allConnections = Array.isArray(conns) ? conns : [];
+      hostCas = Array.isArray(cas) ? cas : [];
       countEl.textContent = allConnections.length ? String(allConnections.length) : '';
       knownHostSet = new Set((Array.isArray(known) ? known : []).map((k) => hostPortKey(k.host, k.port)));
       rebuildGroupOptions();

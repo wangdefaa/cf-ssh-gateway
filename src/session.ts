@@ -1,20 +1,45 @@
 import { localize, type Lang } from './i18n';
 import { DurableObject } from 'cloudflare:workers';
 import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import type { Duplex } from 'node:stream';
 import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper } from 'ssh2';
 import type { ConnRow, Env, Fail, Secret } from './env';
-import { addKnownHost, auditFinish, getConn, getKey, getKnownHosts, insertShellCommands } from './db';
-import { openKeySecret, openPrivSecret, openSecret, routeOf } from './crypto';
+import {
+  addKnownHost,
+  auditFinish,
+  auditFinishStarted,
+  getConn,
+  getKey,
+  getKnownHosts,
+  insertShellCommands,
+  listHostCas,
+  refreshRunOfStep,
+  saveSysinfo,
+} from './db';
+import { b64decode, openKeySecret, openPrivSecret, openSecret, routeOf } from './crypto';
 import { checkCommand, machinePolicy, shQuote, withDirectory } from './policy';
 import { type TokenScope, fileAccessDenied, scopeDenied } from './scope';
 import { redactCommand } from './redact';
 import { SETTLE_MS, TermAuditor, type CmdRecord } from './termaudit';
-import { fingerprintOf, hostKeyAlgorithms, isHostKeyType, keyTypeOf } from './hostkey';
+import { HOST_KEY_TYPES, fingerprintOf, hostKeyAlgorithms, isHostKeyType, keyTypeOf } from './hostkey';
+import {
+  HOST_CERT_ALGORITHMS,
+  type HostCa,
+  type SshCert,
+  casFor,
+  certifiedKey,
+  checkHostCert,
+  isCertType,
+  parseCert,
+  signUserCert,
+} from './sshcert';
 import { type Via, openTcp } from './ssh/socket';
 import { networkBinding } from './network';
-import { KeyInputError, type KeyRequest, type PreparedKey, prepareKeySecret } from './keys';
+import { KeyInputError, type KeyRequest, type PreparedKey, generateKey, prepareKeySecret } from './keys';
 import { loadExecOutput, recordExecOutput } from './execstore';
+import { JOB_READ_MAX, JOB_TIMEOUT_DEFAULT, JOB_TIMEOUT_MAX, type JobState, JobStream } from './jobbuf';
+import { ARCH_COMMAND, OS_RELEASE_MAX, OS_RELEASE_PATHS, type OsInfo, type SysInfo, parseArch, parseOsRelease } from './sysinfo';
 import type { Recorder } from './recording';
 import { listRecording, loadRecordingChunk, recordingWanted, startRecording } from './recstore';
 import {
@@ -28,6 +53,7 @@ import {
 import {
   ChannelOpenError,
   GwError,
+  chmod,
   closeHandle,
   joinRemote,
   lstat,
@@ -53,6 +79,8 @@ const MAX_TTL = 3_600_000;
 /** 每路输出上限。JSON 转义最坏膨胀约 6 倍，2 MiB 时单个响应仍远低于 128 MB 内存上限 */
 export const MAX_OUTPUT = 2 * 1024 * 1024;
 const TCP_TIMEOUT = 10_000;
+/** 读系统信息时 uname -m 最多等多久 */
+const SYSINFO_TIMEOUT = 10_000;
 const READY_TIMEOUT = 20_000;
 const MAX_CHANNELS = 8;
 const MAX_WALK_ENTRIES = 50_000;
@@ -79,9 +107,21 @@ interface Live {
   dead: boolean;
   uses: number;
   sftp?: Promise<SFTPWrapper>;
-  /** 握手时校验通过的主机公钥 */
-  hostKey?: { keyType: string; fingerprint: string };
+  /** 握手时校验通过的主机公钥；hostCa 是凭主机证书认的（签发证书的主机 CA 名字） */
+  hostKey?: HostKeySeen;
 }
+
+type HostKeySeen = { keyType: string; fingerprint: string; hostCa?: string };
+
+/**
+ * 登录用的凭据：保存的密码或私钥；或者用密钥库的密钥签好的短期证书
+ * （certKey 是给 ssh2 的带证书私钥，见 sshcert.ts 的 certifiedKey）
+ */
+type AuthSecret = Secret | { certKey: unknown };
+
+/** 用户证书的有效期：从签发前 1 分钟（容忍时钟偏差）到签发后 5 分钟。只在登录那一下核对，连接建好后不受影响 */
+const USER_CERT_SKEW = 60;
+const USER_CERT_TTL = 300;
 
 export interface ExecOk {
   ok: true;
@@ -128,6 +168,8 @@ export interface DraftParams {
   /** 表单里新填的凭据 */
   secret?: Secret;
   keyId?: string;
+  /** 用密钥库的密钥签发短期证书登录；undefined 是沿用编辑中的机器的设置 */
+  keyCert?: boolean;
   /** 编辑时：凭据没填就沿用这台机器保存的 */
   existing?: string;
 }
@@ -162,6 +204,106 @@ function privNonce(): string {
   const b = crypto.getRandomValues(new Uint8Array(16));
   return Array.from(b, (x) => x.toString(36).padStart(2, '0')).join('').slice(0, 24);
 }
+
+/**
+ * 给远端命令发 KILL（RFC 4254 的 signal 请求，OpenSSH 对命令所在的进程组 killpg）。
+ * ssh2 的 stream.signal() 在 stdin 关了（end）之后什么都不发，而不分配 PTY 的命令一开始就关了 stdin，
+ * 所以直接用底层的 protocol.signal 发（ssh2 的私有接口，升级 ssh2 时要核对）。通道已经关了就不发
+ */
+function sendKill(stream: ClientChannel) {
+  const ch = stream as unknown as {
+    outgoing?: { id: number; state: string };
+    _client?: { _protocol?: { signal(id: number, name: string): void } };
+  };
+  const state = ch.outgoing?.state;
+  // eof：只是我们这边不再发数据（关了 stdin），通道还开着，照样能发请求
+  if (ch.outgoing && (state === 'open' || state === 'eof')) ch._client?._protocol?.signal(ch.outgoing.id, 'KILL');
+}
+
+/** expectSha256 核对版本时最多读多大的远端文件 */
+const VERSION_CHECK_MAX = 8 * 1024 * 1024;
+
+function sha256Hex(data: Uint8Array): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+/** 一路输出收在哪：exec 用 Collector，后台命令用 JobStream */
+interface Sink {
+  push(b: Buffer): void;
+  truncated: boolean;
+  text(): string;
+}
+
+/** 后台命令接到 runExec 上的钩子 */
+interface ExecHooks {
+  out: Sink;
+  err: Sink;
+  /** 命令开始执行了：不提权时是通道打开的时候，提权时是看到开始标记的时候 */
+  started(): void;
+  /** 通道打开后给出停掉命令的办法 */
+  onStream(kill: () => void): void;
+}
+
+/** 一条后台命令（见 SshSession.startJob）。只放内存：实例重启后就没了 */
+interface Job {
+  id: string;
+  /** 开这条命令的身份：取输出、停止只认它 */
+  owner: string;
+  connection: string;
+  /** Worker 写下的 started 审计记录，命令结束时补上结果 */
+  audit: { id: number; ts: number };
+  out: JobStream;
+  err: JobStream;
+  startedAt: number;
+  state: JobState;
+  exitCode: number | null;
+  signal?: string;
+  endedAt?: number;
+  stopRequested: boolean;
+  /** 管理员改了机器配置、删了机器或撤了主机信任，被网关停掉的 */
+  revoked?: boolean;
+  kill?: () => void;
+  /** 等新输出（长轮询）、等结束的 */
+  waiters: Set<() => void>;
+}
+
+export interface JobView {
+  ok: true;
+  job: string;
+  state: JobState;
+  /** 正常退出时的退出码，其余情况是 null */
+  exitCode: number | null;
+  signal?: string;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+  /** 下次从这里接着取 */
+  stdoutOffset: number;
+  stderrOffset: number;
+  /** 到现在一共输出了多少字节 */
+  stdoutTotal: number;
+  stderrTotal: number;
+  /** 要的那一段有多少字节已经丢掉了（每路只留最近 1 MiB） */
+  stdoutSkipped: number;
+  stderrSkipped: number;
+  /** 还有没取完的输出，马上再取一次 */
+  more: boolean;
+}
+
+/** 一台机器上同时最多跑几条后台命令（每条占一个 SSH 通道，留几个给 exec） */
+const JOB_MAX_RUNNING = 4;
+/** 结束后结果还留多久，供最后一次取输出 */
+const JOB_KEEP_MS = 10 * 60_000;
+/** 结束了的最多留几条（每条每路还占着最近约 1 MiB 的输出），多了先丢最早结束的 */
+const JOB_KEEP_MAX = 8;
+/** 在跑的后台命令在存储里的登记，键是它加命令 id，值是那条审计记录（见 recoverJobs） */
+const JOB_KEY = 'job:';
+/** 提权阶段（等密码提示、等命令开始执行）最多等多久；整条命令的超时比它短时按短的算 */
+const PRIV_START_TIMEOUT = 60_000;
+/** 有后台命令时 alarm 每隔多久醒一次：Durable Object 70 秒左右没有请求或事件就会被回收 */
+const JOB_TICK_MS = 30_000;
+
+const NO_JOB: Fail = { ok: false, status: 404, error: '后台命令不存在或已过期，或者不是这个身份开的' };
 
 class Collector {
   private parts: Buffer[] = [];
@@ -224,6 +366,9 @@ export class SshSession extends DurableObject<Env> {
   private uploadGrants = new Map<string, { fileId: string; size: number; mtime: number; at: number }>();
   /** 留存 exec 输出的后台任务排成一队：同一时刻只压缩、加密一份，几条大输出的命令同时结束时内存不会翻倍 */
   private outputQueue: Promise<void> = Promise.resolve();
+  /** 后台命令，键是 id：在跑的，和结束不到 JOB_KEEP_MS 的 */
+  private jobs = new Map<string, Job>();
+  private jobsRecovered = false;
 
   // ---------- 生命周期 ----------
 
@@ -235,10 +380,26 @@ export class SshSession extends DurableObject<Env> {
   private async end() {
     this.active = Math.max(0, this.active - 1);
     this.lastUsed = Date.now();
-    await this.ctx.storage.setAlarm(this.lastUsed + this.ttl);
+    await this.ctx.storage.setAlarm(this.nextAlarm());
+  }
+
+  /** 下次 alarm：缓存连接空闲到期的时候；有后台命令时最晚 JOB_TICK_MS 后就醒，免得实例空闲被回收 */
+  private nextAlarm(): number {
+    const due = this.lastUsed + this.ttl;
+    return this.jobs.size ? Math.min(due, Date.now() + JOB_TICK_MS) : due;
   }
 
   async alarm() {
+    await this.recoverJobs();
+    if (this.jobs.size) {
+      this.pruneJobs(Date.now());
+      if (this.jobs.size) {
+        // 后台命令在跑，或者刚结束、结果还要留一会儿：隔一会儿再醒。缓存连接照常按空闲关，有命令在跑时不关
+        if (this.live && this.active === 0 && !this.runningJobs() && Date.now() >= this.lastUsed + this.ttl - 500) this.closeLive();
+        await this.ctx.storage.setAlarm(Date.now() + JOB_TICK_MS);
+        return;
+      }
+    }
     if (!this.live) return;
     if (this.active > 0) {
       await this.ctx.storage.setAlarm(Date.now() + this.ttl);
@@ -314,6 +475,70 @@ export class SshSession extends DurableObject<Env> {
     }
   }
 
+  /**
+   * 登录要用的凭据。机器设了「用密钥库的密钥签发短期证书」时，签一张证书：
+   * jump 为真（这台机器是别的机器的跳板）时证书带 permit-port-forwarding，不然经它转发不了
+   */
+  private async authSecret(
+    conn: Pick<
+      ConnRow,
+      'key_id' | 'key_cert' | 'name' | 'host' | 'port' | 'username' | 'network' | 'secret_iv' | 'secret_ct' | 'jump_hosts'
+    >,
+    jump: boolean,
+  ): Promise<AuthSecret> {
+    const s = await this.resolveSecret(conn);
+    if (!conn.key_id || conn.key_cert !== 1 || !('privateKey' in s)) return s;
+    return this.userCertSecret(s, conn.name, conn.username, jump);
+  }
+
+  /**
+   * 临时生成一把 ed25519 密钥，用 ca（密钥库里那把私钥）给它签一张几分钟有效的用户证书。
+   * 证书只写这台机器的用户名，Key ID 写机器名，目标机的 sshd 日志里能看到
+   */
+  private async userCertSecret(
+    ca: { privateKey: string; passphrase?: string },
+    name: string,
+    username: string,
+    jump: boolean,
+  ): Promise<AuthSecret> {
+    const eph = await generateKey('ed25519', 'cf-ssh-gateway');
+    const userKey = b64decode(eph.publicKey.split(' ')[1]);
+    const now = Math.floor(Date.now() / 1000);
+    const serial = new DataView(crypto.getRandomValues(new Uint8Array(8)).buffer).getBigUint64(0) >> 1n;
+    let cert: Uint8Array;
+    try {
+      cert = signUserCert(
+        {
+          userKey,
+          principals: [username],
+          keyId: `cf-ssh-gateway ${name}`,
+          validAfter: now - USER_CERT_SKEW,
+          validBefore: now + USER_CERT_TTL,
+          extensions: jump ? ['permit-port-forwarding', 'permit-pty'] : ['permit-pty'],
+          serial,
+          nonce: crypto.getRandomValues(new Uint8Array(32)),
+        },
+        ca.privateKey,
+        ca.passphrase,
+      );
+    } catch (e) {
+      throw new GwError(500, `用密钥库的密钥签发登录证书失败: ${(e as Error).message}`);
+    }
+    return { certKey: certifiedKey(eph.privateKey, cert) };
+  }
+
+  /** 登记的主机 CA。读不出来就当没有：只会让没登记公钥的主机连不上，不会放宽 */
+  private async hostCas(): Promise<HostCa[]> {
+    const rows = await listHostCas(this.env);
+    const out: HostCa[] = [];
+    for (const r of rows) {
+      try {
+        out.push({ id: r.id, name: r.name, key: b64decode(r.public_key.split(' ')[1]), hosts: JSON.parse(r.hosts) as string[] });
+      } catch {}
+    }
+    return out;
+  }
+
   /** 机器的跳板，按顺序。跳板自己的 jump_hosts 不生效 */
   private async loadJumps(conn: Pick<ConnRow, 'jump_hosts'>): Promise<ConnRow[]> {
     const names = JSON.parse(conn.jump_hosts || '[]') as string[];
@@ -336,7 +561,7 @@ export class SshSession extends DurableObject<Env> {
       if (network) {
         const binding = networkBinding(this.env, network);
         if (!binding) {
-          throw new GwError(502, `网络 ${network} 没有配置：wrangler.jsonc 的 vpc_networks 里没有这个绑定`, hopExtra(hop, host, port));
+          throw new GwError(502, `网络 ${network} 没有配置：当前 Worker 没有这个 VPC 绑定`, hopExtra(hop, host, port));
         }
         via = {
           binding,
@@ -385,12 +610,13 @@ export class SshSession extends DurableObject<Env> {
   private async handshake(
     sock: Duplex,
     conn: Pick<ConnRow, 'host' | 'port' | 'username'>,
-    secret: Secret,
+    secret: AuthSecret,
     hop: HopTag,
-  ): Promise<{ client: Client; hostKey: { keyType: string; fingerprint: string } }> {
+  ): Promise<{ client: Client; hostKey: HostKeySeen }> {
     let known: Awaited<ReturnType<typeof getKnownHosts>>;
+    let cas: HostCa[];
     try {
-      known = await getKnownHosts(this.env, conn.host, conn.port);
+      [known, cas] = await Promise.all([getKnownHosts(this.env, conn.host, conn.port), this.hostCas()]);
     } catch (e) {
       // 读登记记录失败时，调用方刚打开的流还没交给 ssh2，要在这里关掉
       sock.destroy();
@@ -400,7 +626,7 @@ export class SshSession extends DurableObject<Env> {
     const extra = hopExtra(hop, conn.host, conn.port);
     const client = new Client();
     let problem: GwError | undefined;
-    let hostKey: { keyType: string; fingerprint: string } | undefined;
+    let hostKey: HostKeySeen | undefined;
     let authOffered = false;
     try {
       await new Promise<void>((resolve, reject) => {
@@ -423,9 +649,42 @@ export class SshSession extends DurableObject<Env> {
           // 同步返回结果：ssh2 在处理服务端 NEWKEYS 之前就得到结论，认证不可能抢在校验前面
           hostVerifier: ((key: Buffer) => {
             const blob = new Uint8Array(key.buffer, key.byteOffset, key.byteLength);
-            const type = keyTypeOf(blob);
-            const fp = fingerprintOf(blob);
+            let type = keyTypeOf(blob);
+            let fp: string;
+            // 主机证书：指纹按证书里那把公钥算，和登记普通公钥时一样
+            let cert: SshCert | undefined;
+            if (isCertType(type)) {
+              try {
+                cert = parseCert(blob);
+              } catch (e) {
+                problem = new GwError(
+                  502,
+                  typeof hop === 'string'
+                    ? `跳板 ${hop}（${hp}） 出示的主机证书无法解析: ${(e as Error).message}`
+                    : `主机 ${hp} 出示的主机证书无法解析: ${(e as Error).message}`,
+                  extra,
+                );
+                return false;
+              }
+              type = cert.keyType;
+              fp = fingerprintOf(cert.key);
+            } else fp = fingerprintOf(blob);
             const rec = known.find((k) => k.key_type === type);
+            if (!rec && cert) {
+              const chk = checkHostCert(cert, conn.host, cas, Date.now());
+              if (chk.ok) {
+                hostKey = { keyType: type, fingerprint: fp, hostCa: chk.ca.name };
+                return true;
+              }
+              problem = new GwError(
+                412,
+                typeof hop === 'string'
+                  ? `跳板 ${hop}（${hp}） 的主机证书没通过校验（${chk.reason}），公钥也没有登记。收到的 ${type} 公钥指纹: ${fp}，确认无误后可以执行 trust-host 登记`
+                  : `主机 ${hp} 的主机证书没通过校验（${chk.reason}），公钥也没有登记。收到的 ${type} 公钥指纹: ${fp}，确认无误后可以执行 trust-host 登记`,
+                { fingerprint: fp, keyType: type, ...extra },
+              );
+              return false;
+            }
             if (!rec) {
               problem = new GwError(
                 412,
@@ -457,14 +716,18 @@ export class SshSession extends DurableObject<Env> {
             }
             if (authOffered) return false;
             authOffered = true;
+            if ('certKey' in secret) return { type: 'publickey', username: conn.username, key: secret.certKey };
             return 'password' in secret ? 'password' : 'publickey';
           }) as never,
         };
+        // 登记过公钥：只协商登记过的类型（证书不起作用）。没登记、但有主机 CA 负责这个主机名：先请主机出示证书
         if (known.length) {
           cfg.algorithms = { serverHostKey: hostKeyAlgorithms(known.map((k) => k.key_type)) as never };
+        } else if (casFor(conn.host, cas).length) {
+          cfg.algorithms = { serverHostKey: [...HOST_CERT_ALGORITHMS, ...hostKeyAlgorithms([...HOST_KEY_TYPES])] as never };
         }
         if ('password' in secret) cfg.password = secret.password;
-        else {
+        else if ('privateKey' in secret) {
           cfg.privateKey = secret.privateKey;
           if (secret.passphrase) cfg.passphrase = secret.passphrase;
         }
@@ -501,13 +764,23 @@ export class SshSession extends DurableObject<Env> {
   private async openSsh(
     conn: Pick<
       ConnRow,
-      'name' | 'host' | 'port' | 'username' | 'network' | 'updated_at' | 'jump_hosts' | 'key_id' | 'secret_iv' | 'secret_ct'
+      | 'name'
+      | 'host'
+      | 'port'
+      | 'username'
+      | 'network'
+      | 'updated_at'
+      | 'jump_hosts'
+      | 'key_id'
+      | 'key_cert'
+      | 'secret_iv'
+      | 'secret_ct'
     >,
-    override?: Secret,
+    override?: AuthSecret,
     jumps?: ConnRow[],
   ): Promise<Live> {
     const route = jumps ?? (await this.loadJumps(conn));
-    const secret = override ?? (await this.resolveSecret(conn));
+    const secret = override ?? (await this.authSecret(conn, false));
     const chain: Client[] = [];
     const endChain = () => {
       for (const c of chain.splice(0).reverse()) {
@@ -516,12 +789,12 @@ export class SshSession extends DurableObject<Env> {
         } catch {}
       }
     };
-    let final: { client: Client; hostKey: { keyType: string; fingerprint: string } };
+    let final: { client: Client; hostKey: HostKeySeen };
     try {
       let prev: Client | null = null;
       for (const j of route) {
         // 先取凭据再开流：取凭据失败时不会留下没人关的 TCP 连接
-        const hopSecret = await this.resolveSecret(j);
+        const hopSecret = await this.authSecret(j, true);
         const sock = await this.openStream(prev, j.host, j.port, j.name, j.network);
         const { client } = await this.handshake(sock, j, hopSecret, j.name);
         chain.push(client);
@@ -691,6 +964,7 @@ export class SshSession extends DurableObject<Env> {
   /**
    * 执行一条命令。带 priv 时执行的是 buildPrivilegedCommand(priv)（priv.command 就是 cmd、priv.pty 就是 pty），
    * 输出先经 PrivilegeFilter：它看到密码提示才让我们发密码，看到开始标记才放出命令的输出；没能开始执行时结果带 privilegeError。
+   * 带 hooks 时是后台命令：输出写进 hooks 给的地方，开始执行时、通道打开时通知它
    */
   private runExec(
     client: Client,
@@ -698,6 +972,7 @@ export class SshSession extends DurableObject<Env> {
     pty: boolean,
     timeoutMs: number,
     priv?: PrivilegeSpec,
+    hooks?: ExecHooks,
   ): Promise<ExecOk & { privilegeError?: PrivilegeError }> {
     return new Promise((resolve, reject) => {
       const opts = pty ? { pty: { term: 'xterm-256color', cols: 200, rows: 50 } } : {};
@@ -705,8 +980,8 @@ export class SshSession extends DurableObject<Env> {
         client.exec(priv ? buildPrivilegedCommand(priv) : cmd, opts as never, (err, stream) => {
           // 只有服务端明确拒绝开通道（带 reason）时才能确定命令没发出去
           if (err) return reject(new ChannelOpenError(err.message, (err as { reason?: unknown }).reason !== undefined));
-          const out = new Collector();
-          const errOut = new Collector();
+          const out: Sink = hooks?.out ?? new Collector();
+          const errOut: Sink = hooks?.err ?? new Collector();
           let exitCode: number | null = null;
           let signal: string | undefined;
           let gotExit = false;
@@ -714,6 +989,7 @@ export class SshSession extends DurableObject<Env> {
           let done = false;
           let privErr: PrivilegeError | undefined;
           let stdinEnded = false;
+          let privStarted = false;
           // 不分配 PTY 时关闭 stdin，读 stdin 的命令能立即拿到 EOF
           const endStdin = () => {
             if (pty || stdinEnded) return;
@@ -731,7 +1007,12 @@ export class SshSession extends DurableObject<Env> {
                   } catch {}
                   endStdin();
                 },
-                started: endStdin,
+                started: () => {
+                  privStarted = true;
+                  clearTimeout(privTimer);
+                  endStdin();
+                  hooks?.started();
+                },
                 abort: (e) => {
                   privErr = e;
                   try {
@@ -740,7 +1021,7 @@ export class SshSession extends DurableObject<Env> {
                 },
               })
             : null;
-          const push = (c: Collector, u: Uint8Array) => {
+          const push = (c: Sink, u: Uint8Array) => {
             if (u.length) c.push(Buffer.from(u.buffer, u.byteOffset, u.byteLength));
           };
           const finish = () => {
@@ -748,6 +1029,7 @@ export class SshSession extends DurableObject<Env> {
             done = true;
             clearTimeout(timer);
             clearTimeout(hardTimer);
+            clearTimeout(privTimer);
             if (filter) {
               const rest = filter.finish(gotExit ? exitCode : null);
               push(out, rest.stdout);
@@ -769,7 +1051,7 @@ export class SshSession extends DurableObject<Env> {
           const timer = setTimeout(() => {
             timedOut = true;
             try {
-              stream.signal('KILL');
+              sendKill(stream);
             } catch {}
             try {
               stream.close();
@@ -780,6 +1062,23 @@ export class SshSession extends DurableObject<Env> {
             timedOut = true;
             finish();
           }, timeoutMs + 5000);
+          // 提权阶段单独限时：远端出了认不出的提示（二次验证之类）时，不用等到整条命令的超时（后台命令最长 4 小时）
+          const privTimer = priv
+            ? setTimeout(
+                () => {
+                  if (privStarted || done) return;
+                  timedOut = true;
+                  try {
+                    sendKill(stream);
+                  } catch {}
+                  try {
+                    stream.close();
+                  } catch {}
+                  setTimeout(finish, 5000);
+                },
+                Math.min(timeoutMs, PRIV_START_TIMEOUT),
+              )
+            : undefined;
           stream.on('data', (d: Buffer) => (filter ? push(out, filter.stdout(d)) : out.push(d)));
           stream.stderr.on('data', (d: Buffer) => (filter ? push(errOut, filter.stderr(d)) : errOut.push(d)));
           stream.on('exit', (code: number | null, sig?: string) => {
@@ -789,6 +1088,19 @@ export class SshSession extends DurableObject<Env> {
           });
           stream.on('close', finish);
           stream.on('error', () => {});
+          if (hooks) {
+            // 停掉后台命令：和超时一样发 KILL 再关通道；远端不回应关闭时 5 秒后自己收尾
+            hooks.onStream(() => {
+              try {
+                sendKill(stream);
+              } catch {}
+              try {
+                stream.close();
+              } catch {}
+              setTimeout(finish, 5000);
+            });
+            if (!priv) hooks.started();
+          }
           // 提权且有密码时，等发完密码或确认命令已开始再关 stdin；其余情况立即关
           if (!priv || priv.password === null) endStdin();
         });
@@ -833,27 +1145,301 @@ export class SshSession extends DurableObject<Env> {
       const cmd = withDirectory(p.directory, p.command);
       const pty = p.pty ?? conn.pty === 1;
       const timeout = Math.min(Math.max(p.timeoutMs ?? 30_000, 1), MAX_TTL);
-      if (!p.privilege) {
-        return this.withSession(conn, !!p.noCache, (live) => this.runExec(live.client, cmd, pty, timeout));
-      }
-      const who = await this.privilegeFor(conn, p.privilege);
-      const once = (usePty: boolean) =>
-        this.withSession(conn, !!p.noCache, (live) =>
-          this.runExec(live.client, cmd, usePty, timeout, { ...who, command: cmd, pty: usePty, nonce: privNonce() }),
-        );
-      let r = await once(pty);
-      // 远端要求终端（sudoers 的 requiretty 等）：分配 PTY 再试一次，这时密码经 PTY 输入
-      if (r.privilegeError?.retryWithPty && !pty) r = await once(true);
-      if (r.privilegeError) {
-        const extra = { privilegeError: r.privilegeError.code };
-        // 认不出的提示（二次验证等）会一直等到超时；连接断了也不是认证问题，分别报 504 / 502
-        if (r.timedOut) throw new GwError(504, `提权阶段超时，没能开始执行命令：${r.privilegeError.message}`, extra);
-        if (r.abnormal) throw new GwError(502, `提权阶段连接中断：${r.privilegeError.message}`, extra);
-        throw new GwError(403, r.privilegeError.message, extra);
-      }
-      const { privilegeError: _, ...ok } = r;
-      return ok;
+      const once = (usePty: boolean, priv?: PrivilegeSpec) =>
+        this.withSession(conn, !!p.noCache, (live) => this.runExec(live.client, cmd, usePty, timeout, priv));
+      return p.privilege ? this.privileged(conn, p.privilege, cmd, pty, once) : once(pty);
     });
+  }
+
+  /**
+   * 提权执行：once 按给的提权设置执行一次。远端要求终端（sudoers 的 requiretty 等）时分配 PTY 再试一次，
+   * 这时密码经 PTY 输入；没能开始执行时按原因抛错
+   */
+  private async privileged(
+    conn: ConnRow,
+    kind: PrivilegeKind,
+    cmd: string,
+    pty: boolean,
+    once: (usePty: boolean, priv: PrivilegeSpec) => Promise<ExecOk & { privilegeError?: PrivilegeError }>,
+  ): Promise<ExecOk> {
+    const who = await this.privilegeFor(conn, kind);
+    const spec = (usePty: boolean): PrivilegeSpec => ({ ...who, command: cmd, pty: usePty, nonce: privNonce() });
+    let r = await once(pty, spec(pty));
+    if (r.privilegeError?.retryWithPty && !pty) r = await once(true, spec(true));
+    if (r.privilegeError) {
+      const extra = { privilegeError: r.privilegeError.code };
+      // 认不出的提示（二次验证等）会一直等到超时；连接断了也不是认证问题，分别报 504 / 502
+      if (r.timedOut) throw new GwError(504, `提权阶段超时，没能开始执行命令：${r.privilegeError.message}`, extra);
+      if (r.abnormal) throw new GwError(502, `提权阶段连接中断：${r.privilegeError.message}`, extra);
+      throw new GwError(403, r.privilegeError.message, extra);
+    }
+    const { privilegeError: _, ...ok } = r;
+    return ok;
+  }
+
+  // ---------- 后台命令 ----------
+
+  /**
+   * 后台命令：和 exec 一样检查、执行，命令一开始执行就返回 id，之后用 pollJob 按偏移取输出、stopJob 停掉。
+   * p.audit 是 Worker 写下的 started 记录（只由 Worker 按写入结果填），命令结束时由这里补上结果、按设置留存输出。
+   * p.owner 是开命令的身份（只由 Worker 按鉴权结果填），取输出、停止只认它
+   */
+  async startJob(
+    p: CommonParams & {
+      command: string;
+      directory?: string;
+      timeoutMs?: number;
+      pty?: boolean;
+      privilege?: PrivilegeKind;
+      owner: string;
+      audit: { id: number; ts: number };
+    },
+  ): Promise<{ ok: true; job: string; timeoutMs: number } | Fail> {
+    this.pruneJobs(Date.now());
+    await this.recoverJobs();
+    return this.run(p, async (conn) => {
+      const deny = checkCommand(conn, p.command, p.scope);
+      if (deny) throw new GwError(403, deny);
+      if (this.runningJobs() >= JOB_MAX_RUNNING) {
+        throw new GwError(429, `这台机器上已经有 ${JOB_MAX_RUNNING} 条后台命令在跑，等它们结束或停掉一条再开`);
+      }
+      const cmd = withDirectory(p.directory, p.command);
+      const pty = p.pty ?? conn.pty === 1;
+      const timeout = Math.min(Math.max(p.timeoutMs ?? JOB_TIMEOUT_DEFAULT, 1), JOB_TIMEOUT_MAX);
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
+      const wake = () => this.wakeJob(job);
+      const job: Job = {
+        id,
+        owner: p.owner,
+        connection: p.connection,
+        audit: p.audit,
+        out: new JobStream(MAX_OUTPUT, wake),
+        err: new JobStream(MAX_OUTPUT, wake),
+        startedAt: Date.now(),
+        state: 'running',
+        exitCode: null,
+        stopRequested: false,
+        waiters: new Set(),
+      };
+      // 命令真正开始执行（提权时过了密码那一步）才返回 id；在那之前失败的，照 exec 的样子报错，Worker 写进审计
+      let launched = false;
+      let onLaunch!: () => void;
+      let onFail!: (e: unknown) => void;
+      const launch = new Promise<void>((resolve, reject) => {
+        onLaunch = () => {
+          launched = true;
+          resolve();
+        };
+        onFail = reject;
+      });
+      const hooks: ExecHooks = {
+        out: job.out,
+        err: job.err,
+        started: () => onLaunch(),
+        onStream: (kill) => {
+          job.kill = kill;
+          if (job.stopRequested || job.revoked) kill();
+        },
+      };
+      const once = (usePty: boolean, priv?: PrivilegeSpec) =>
+        this.withSession(conn, !!p.noCache, (live) => this.runExec(live.client, cmd, usePty, timeout, priv, hooks));
+      const whole = p.privilege ? this.privileged(conn, p.privilege, cmd, pty, once) : once(pty);
+      this.jobs.set(id, job);
+      // 留一条登记：实例重启后凭它给这条命令的审计收尾（见 recoverJobs）
+      void this.ctx.storage.put(JOB_KEY + id, job.audit).catch(() => {});
+      whole.then(
+        (r) => {
+          if (!launched) onLaunch();
+          this.finishJob(job, r);
+        },
+        (e) => {
+          if (launched) this.finishJob(job, toFail(e));
+          else {
+            this.jobs.delete(id);
+            void this.ctx.storage.delete(JOB_KEY + id).catch(() => {});
+            onFail(e);
+          }
+        },
+      );
+      await launch;
+      return { ok: true as const, job: id, timeoutMs: timeout };
+    });
+  }
+
+  /**
+   * 取后台命令的输出：两路各从给的偏移开始，每路最多 JOB_READ_MAX 字节。
+   * waitMs 大于 0 且命令还在跑、两路都没有新输出时，等到有新输出、命令结束或者时间到
+   */
+  async pollJob(p: {
+    connection: string;
+    scope: TokenScope | null;
+    owner: string;
+    ownerSince?: number;
+    job: string;
+    stdoutOffset: number;
+    stderrOffset: number;
+    waitMs: number;
+  }): Promise<JobView | Fail> {
+    const denied = scopeFail(p);
+    if (denied) return denied;
+    this.pruneJobs(Date.now());
+    const job = this.ownedJob(p);
+    if (!job) return NO_JOB;
+    // 两路都取不到东西才等。只剩半个字符（要等后面的字节）也算取不到：不然客户端会拿着同一个偏移空转
+    const quiet = () => !job.out.readable(p.stdoutOffset) && !job.err.readable(p.stderrOffset);
+    if (job.state === 'running' && p.waitMs > 0 && quiet()) await this.waitJob(job, p.waitMs, () => !quiet());
+    return this.jobView(job, p.stdoutOffset, p.stderrOffset);
+  }
+
+  /** 停掉后台命令（发 KILL，关通道），等它收尾最多 10 秒。已经结束的原样返回，stopped 是 false */
+  async stopJob(p: {
+    connection: string;
+    scope: TokenScope | null;
+    owner: string;
+    ownerSince?: number;
+    job: string;
+  }): Promise<(JobView & { stopped: boolean }) | Fail> {
+    const denied = scopeFail(p);
+    if (denied) return denied;
+    this.pruneJobs(Date.now());
+    const job = this.ownedJob(p);
+    if (!job) return NO_JOB;
+    const stopped = job.state === 'running';
+    if (stopped) {
+      job.stopRequested = true;
+      job.kill?.();
+      await this.waitJob(job, 10_000, () => job.state !== 'running');
+    }
+    return { ...this.jobView(job, job.out.total, job.err.total), stopped };
+  }
+
+  /**
+   * 这个身份开的后台命令。别人的、过期的都当不存在；ownerSince 是令牌的签发时间：
+   * 比它还早开的命令是吊销前的同名令牌开的，也不算
+   */
+  private ownedJob(p: { job: string; owner: string; ownerSince?: number }): Job | undefined {
+    const job = this.jobs.get(p.job);
+    if (!job || job.owner !== p.owner) return undefined;
+    if (p.ownerSince !== undefined && job.startedAt < p.ownerSince) return undefined;
+    return job;
+  }
+
+  /** 等 job 有动静（新输出、结束）且 done() 成立，最多 ms 毫秒 */
+  private async waitJob(job: Job, ms: number, done: () => boolean): Promise<void> {
+    const deadline = Date.now() + ms;
+    while (job.state === 'running' && Date.now() < deadline) {
+      await new Promise<void>((resolve) => {
+        const fire = () => {
+          clearTimeout(timer);
+          job.waiters.delete(fire);
+          resolve();
+        };
+        const timer = setTimeout(fire, deadline - Date.now());
+        job.waiters.add(fire);
+      });
+      if (done()) return;
+    }
+  }
+
+  private wakeJob(job: Job) {
+    for (const w of [...job.waiters]) w();
+  }
+
+  private runningJobs(): number {
+    let n = 0;
+    for (const j of this.jobs.values()) if (j.state === 'running') n++;
+    return n;
+  }
+
+  /** 结束超过 JOB_KEEP_MS 的不再留；结束了的最多留 JOB_KEEP_MAX 条，多了先丢最早结束的 */
+  private pruneJobs(now: number) {
+    const ended: Job[] = [];
+    for (const [id, j] of this.jobs) {
+      if (j.endedAt === undefined) continue;
+      if (now - j.endedAt > JOB_KEEP_MS) this.jobs.delete(id);
+      else ended.push(j);
+    }
+    ended.sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0));
+    for (const j of ended.slice(0, Math.max(0, ended.length - JOB_KEEP_MAX))) this.jobs.delete(j.id);
+  }
+
+  /**
+   * 实例重启前还在跑的后台命令：内存里的状态没了，命令也随连接断了，可审计还停在 started。
+   * 开命令时在存储里留了登记，这里按登记把结果补成 abnormal。每个实例只查一次
+   */
+  private async recoverJobs(): Promise<void> {
+    if (this.jobsRecovered) return;
+    this.jobsRecovered = true;
+    try {
+      const lost = await this.ctx.storage.list<{ id: number; ts: number }>({ prefix: JOB_KEY });
+      const now = Date.now();
+      for (const [key, a] of lost) {
+        if (this.jobs.has(key.slice(JOB_KEY.length))) continue;
+        if (a && Number.isInteger(a.id) && (await auditFinishStarted(this.env, a.id, 'abnormal', Math.max(0, now - a.ts)))) {
+          await refreshRunOfStep(this.env, a.id);
+        }
+        await this.ctx.storage.delete(key);
+      }
+    } catch (err) {
+      this.jobsRecovered = false;
+      console.error('job recovery failed', (err as Error)?.message);
+    }
+  }
+
+  private jobView(job: Job, stdoutOffset: number, stderrOffset: number): JobView {
+    const final = job.state !== 'running';
+    const o = job.out.read(stdoutOffset, JOB_READ_MAX, final);
+    const e = job.err.read(stderrOffset, JOB_READ_MAX, final);
+    // 还在跑时，被扣下的半个字符不算「没取完」
+    const left = (s: JobStream, next: number) => (final ? next < s.total : s.readable(next));
+    return {
+      ok: true,
+      job: job.id,
+      state: job.state,
+      exitCode: job.state === 'exited' ? job.exitCode : null,
+      ...(job.signal ? { signal: job.signal } : {}),
+      durationMs: (job.endedAt ?? Date.now()) - job.startedAt,
+      stdout: o.text,
+      stderr: e.text,
+      stdoutOffset: o.next,
+      stderrOffset: e.next,
+      stdoutTotal: o.total,
+      stderrTotal: e.total,
+      stdoutSkipped: o.skipped,
+      stderrSkipped: e.skipped,
+      more: left(job.out, o.next) || left(job.err, e.next),
+    };
+  }
+
+  /** 命令结束：Worker 只写了 started，这里补上结果和耗时；输出和 exec 一样按设置留存 */
+  private finishJob(job: Job, r: ExecOk | Fail) {
+    if (job.endedAt !== undefined) return;
+    job.endedAt = Date.now();
+    let outcome: string;
+    if (!r.ok) {
+      job.state = 'abnormal';
+      outcome = `error ${r.status}: ${r.error}`;
+    } else {
+      job.exitCode = r.exitCode;
+      job.signal = r.signal;
+      job.state = job.stopRequested ? 'stopped' : job.revoked ? 'abnormal' : r.timedOut ? 'timeout' : r.abnormal ? 'abnormal' : 'exited';
+      outcome = job.state === 'exited' ? `exit=${r.exitCode}` : job.state;
+    }
+    this.wakeJob(job);
+    // 这条命令挂在任务下面、任务又已经结束了的，补完结果把任务的汇总重算一遍
+    this.ctx.waitUntil(
+      auditFinish(this.env, job.audit.id, outcome, job.endedAt - job.audit.ts).then(() => refreshRunOfStep(this.env, job.audit.id)),
+    );
+    void this.ctx.storage.delete(JOB_KEY + job.id).catch(() => {});
+    // 开头那段已经在 r 里了（输出留存用的是它），不再占着；结束了的命令也只留最近几条
+    job.out.release();
+    job.err.release();
+    this.pruneJobs(job.endedAt);
+    if (r.ok) {
+      const work = this.outputQueue.then(() => recordExecOutput(this.env, job.connection, job.audit, r)).catch(() => {});
+      this.outputQueue = work;
+      this.ctx.waitUntil(work);
+    }
   }
 
   /** 提权的目标用户和要自动输入的密码 */
@@ -910,7 +1496,7 @@ export class SshSession extends DurableObject<Env> {
     try {
       let prev: Client | null = null;
       for (const j of route) {
-        const hopSecret = await this.resolveSecret(j);
+        const hopSecret = await this.authSecret(j, true);
         const s = await this.openStream(prev, j.host, j.port, j.name, j.network);
         const { client } = await this.handshake(s, j, hopSecret, j.name);
         chain.push(client);
@@ -1176,6 +1762,9 @@ export class SshSession extends DurableObject<Env> {
                 st ? `临时文件大小校验失败：${st.size}/${p.size}` : `临时文件大小校验失败：不存在/${p.size}`,
               );
             }
+            // 覆盖已有文件时权限照旧：临时文件是按默认权限新建的，直接换上去会把只给属主读的文件变宽、让脚本丢执行位
+            const old = await stat(s, p.path);
+            if (old?.isFile()) await chmod(s, part, old.mode & 0o7777);
             await renameOver(s, part, p.path);
             await unlink(s, metaPath).catch(() => {});
           }
@@ -1232,7 +1821,7 @@ export class SshSession extends DurableObject<Env> {
         }
       }
     } catch (e) {
-      return toFail(e);
+      return hideOutOfScopeHop(toFail(e), p.scope);
     } finally {
       if (!handedOff) await this.end();
     }
@@ -1250,13 +1839,17 @@ export class SshSession extends DurableObject<Env> {
         const data = await readSmallFile(s, p.path, st.size).catch((e) => {
           throw sftpError(e, p.path);
         });
-        return { ok: true as const, size: st.size, data: new Uint8Array(data) };
+        return { ok: true as const, size: st.size, data: new Uint8Array(data), sha256: sha256Hex(data) };
       }),
     );
   }
 
-  /** MCP 用：写小文件（排他创建随机名的临时文件，再原子替换） */
-  async writeFile(p: CommonParams & { path: string; data: Uint8Array; overwrite: boolean }) {
+  /**
+   * MCP 用：写小文件（排他创建随机名的临时文件，再原子替换）。
+   * 带 expectSha256 时只覆盖这个版本：写临时文件前、改名前各核对一次远端现在的内容，对不上就不写（409），
+   * 免得「读出来改完写回去」时把别人中间的修改盖掉。两次核对之间远端还能被改，这一点 SFTP 做不到原子
+   */
+  async writeFile(p: CommonParams & { path: string; data: Uint8Array; overwrite: boolean; expectSha256?: string }) {
     return this.runFile(p, (conn) =>
       this.withPathLock(p.path, () =>
         this.withSession(conn, !!p.noCache, async (live) => {
@@ -1266,28 +1859,49 @@ export class SshSession extends DurableObject<Env> {
           if (!dst || !dst.isDirectory()) throw new GwError(400, `远端目录不存在或不可访问: ${dir}`);
           const target = await stat(s, p.path);
           if (target && target.isDirectory()) throw new GwError(400, `远端目标是目录: ${p.path}`);
-          if (target && !p.overwrite) throw new GwError(409, `远端文件已存在: ${p.path}（需要 overwrite=true）`);
+          const expect = p.expectSha256;
+          if (expect) await this.assertVersion(s, p.path, expect);
+          else if (target && !p.overwrite) throw new GwError(409, `远端文件已存在: ${p.path}（需要 overwrite=true）`);
           const rand = [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, '0')).join('');
           const tmp = `${tempPaths(p.path).part}.${rand}`;
-          await writeWholeFile(s, tmp, p.data);
+          // 覆盖已有文件时权限照旧：临时文件先只给属主读写，写完改成原文件的权限再换上去
+          const keepMode = target ? target.mode & 0o7777 : undefined;
+          await writeWholeFile(s, tmp, p.data, keepMode === undefined ? undefined : 0o600);
           try {
+            if (expect) await this.assertVersion(s, p.path, expect);
+            if (keepMode !== undefined) await chmod(s, tmp, keepMode);
             await renameOver(s, tmp, p.path);
           } catch (e) {
             await unlink(s, tmp).catch(() => {});
             throw e;
           }
-          return { ok: true as const, size: p.data.byteLength, overwritten: !!target };
+          return { ok: true as const, size: p.data.byteLength, overwritten: !!target, sha256: sha256Hex(p.data) };
         }),
       ),
     );
   }
 
+  /** 远端文件现在的内容是不是 expect 这个版本（sha256），不是就 409，报错里带上现在的版本 */
+  private async assertVersion(s: SFTPWrapper, path: string, expect: string): Promise<void> {
+    const st = await stat(s, path);
+    if (!st) throw new GwError(409, `远端文件不存在了: ${path}（expectSha256 要求覆盖已有的文件）`);
+    if (!st.isFile()) throw new GwError(400, `远端路径不是普通文件: ${path}`);
+    if (st.size > VERSION_CHECK_MAX) {
+      throw new GwError(413, `远端文件 ${st.size} 字节，超过核对版本的上限 ${VERSION_CHECK_MAX}，不能用 expectSha256`);
+    }
+    const data = await readSmallFile(s, path, st.size).catch((e) => {
+      throw sftpError(e, path);
+    });
+    const now = sha256Hex(data);
+    if (now !== expect) throw new GwError(409, `远端文件已经被改过（现在的 sha256 是 ${now}），请重新读取后再改`);
+  }
+
   // ---------- 保存前测试 ----------
 
   /** 表单里的配置拼成一条临时连接，凭据按「新填的 → 密钥库 → 编辑中的机器保存的」顺序取。不写 D1 */
-  private async draftRoute(p: DraftParams): Promise<{ conn: ConnRow; secret: Secret; jumps: ConnRow[] }> {
+  private async draftRoute(p: DraftParams): Promise<{ conn: ConnRow; secret: AuthSecret; jumps: ConnRow[] }> {
     if (p.jumpHosts.includes(p.existing ?? p.name)) throw new GwError(400, '跳板不能是这台机器自己');
-    let secret: Secret;
+    let secret: AuthSecret;
     if (p.secret) secret = p.secret;
     else if (p.keyId) {
       if (!(await getKey(this.env, p.keyId))) throw new GwError(400, `密钥不存在: ${p.keyId}`);
@@ -1302,6 +1916,7 @@ export class SshSession extends DurableObject<Env> {
         secret_ct: '',
         jump_hosts: '[]',
       });
+      if (p.keyCert && 'privateKey' in secret) secret = await this.userCertSecret(secret, p.name || p.host, p.username, false);
     } else if (p.existing) {
       const row = await getConn(this.env, p.existing);
       if (!row) throw new GwError(404, `连接不存在: ${p.existing}`);
@@ -1317,6 +1932,9 @@ export class SshSession extends DurableObject<Env> {
         throw new GwError(400, '修改 host、port、username、网络或跳板时必须重新提供 password 或 privateKey');
       }
       secret = await this.resolveSecret(row);
+      if (row.key_id && (p.keyCert ?? row.key_cert === 1) && 'privateKey' in secret) {
+        secret = await this.userCertSecret(secret, p.name || row.name, p.username, false);
+      }
     } else {
       throw new GwError(400, '新连接必须提供 password、privateKey 或 keyId');
     }
@@ -1432,17 +2050,73 @@ export class SshSession extends DurableObject<Env> {
 
   // ---------- 测试连接 / 安装公钥 ----------
 
-  /** 用一条临时连接完成握手和认证后立即断开，不执行命令 */
-  async testConnection(p: CommonParams) {
+  /**
+   * 用一条临时连接完成握手和认证后立即断开。sysinfo 为真时（只有管理接口会传，审计先记了「读取系统信息」），
+   * 断开前读一次系统和架构存进 D1：SFTP 读 os-release，执行 uname -m（机器的命令名单不允许就不执行）
+   */
+  async testConnection(p: CommonParams & { sysinfo?: boolean; audit?: { id: number; ts: number } }) {
+    const r = await this.testOnce(p);
+    // 带着审计记录来的（读系统信息的测试），结果在这里补，见 admin.ts 的 testWithSysinfo
+    if (p.audit) {
+      const outcome = r.ok ? `ok ${r.latencyMs}ms` : `error ${r.status}: ${r.error}`;
+      await auditFinish(this.env, p.audit.id, outcome, Date.now() - p.audit.ts);
+    }
+    return r;
+  }
+
+  private testOnce(p: CommonParams & { sysinfo?: boolean }) {
     return this.run(p, async (conn) => {
       const t0 = Date.now();
       const live = await this.openSsh(conn);
       const latencyMs = Date.now() - t0;
+      let sysinfo: SysInfo | undefined;
       try {
-        live.client.end();
-      } catch {}
-      return { ok: true as const, latencyMs, ...live.hostKey };
+        if (p.sysinfo) {
+          sysinfo = await this.readSysinfo(live, conn);
+          await saveSysinfo(this.env, conn.name, conn.updated_at, sysinfo);
+        }
+      } finally {
+        try {
+          live.client.end();
+        } catch {}
+      }
+      return { ok: true as const, latencyMs, ...live.hostKey, ...(sysinfo ? { sysinfo } : {}) };
     });
+  }
+
+  /** 读系统和架构。读不到的项留空，不报错：这只是显示用的信息 */
+  private async readSysinfo(live: Live, conn: ConnRow): Promise<SysInfo> {
+    const readOs = async (): Promise<OsInfo | null> => {
+      const s = await this.sftpOf(live);
+      for (const path of OS_RELEASE_PATHS) {
+        const st = await stat(s, path).catch(() => null);
+        if (!st || !st.isFile() || st.size > OS_RELEASE_MAX) continue;
+        const found = parseOsRelease((await readSmallFile(s, path, st.size)).toString('utf8'));
+        if (found) return found;
+      }
+      return null;
+    };
+    // SFTP 这几步自己没有超时：远端的 SFTP 子系统不回应时，到点就当读不到，不拖住已经通了的测试
+    let os: OsInfo | null = null;
+    let osTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      os = await Promise.race([
+        readOs(),
+        new Promise<null>((resolve) => {
+          osTimer = setTimeout(() => resolve(null), SYSINFO_TIMEOUT);
+        }),
+      ]);
+    } catch {
+    } finally {
+      clearTimeout(osTimer);
+    }
+    if (checkCommand(conn, ARCH_COMMAND, null)) return { os, arch: null, archNote: 'denied', at: Date.now() };
+    let arch: string | null = null;
+    try {
+      const r = await this.runExec(live.client, ARCH_COMMAND, false, SYSINFO_TIMEOUT);
+      if (r.exitCode === 0) arch = parseArch(r.stdout);
+    } catch {}
+    return arch ? { os, arch, at: Date.now() } : { os, arch: null, archNote: 'failed', at: Date.now() };
   }
 
   /**
@@ -1594,13 +2268,19 @@ export class SshSession extends DurableObject<Env> {
     const flushCmds = async () => {
       while (cmdQueue.length) {
         const batch = cmdQueue.splice(0, 50);
-        await insertShellCommands(
-          this.env,
-          auditId,
-          actor,
-          conn.name,
-          batch.map((r) => ({ ts: r.ts, kind: r.kind, text: redactCommand(r.text) })),
-        );
+        try {
+          await insertShellCommands(
+            this.env,
+            auditId,
+            actor,
+            conn.name,
+            batch.map((r) => ({ ts: r.ts, kind: r.kind, text: redactCommand(r.text) })),
+          );
+        } catch (err) {
+          // 没写进去的这一批放回队首：终端断开、收尾时还会再写一次，库只是一时写不进的话不会丢
+          cmdQueue.unshift(...batch);
+          throw err;
+        }
       }
     };
     const runFlush = () => {
@@ -1848,6 +2528,18 @@ export class SshSession extends DurableObject<Env> {
   /** 关闭缓存连接（相当于 stop-daemon）。shells 为真时连同打开中的交互式终端一起关闭 */
   async closeSession(p: { shells?: boolean } = {}) {
     const had = !!this.live;
+    if (p.shells) {
+      // 管理员改了配置、删了机器或撤了主机信任：在跑的后台命令一并停掉（不走缓存连接的那些，光关缓存连接停不掉）
+      for (const j of this.jobs.values()) {
+        if (j.state !== 'running') continue;
+        j.revoked = true;
+        j.kill?.();
+      }
+    } else if (this.runningJobs() > 0) {
+      // 普通的断开谁都能调（范围内的令牌，次数用完的也行），不能让它把别人在跑的后台命令掐掉：
+      // 缓存连接留着，命令跑完后照常按空闲关
+      return { ok: true as const, closed: false };
+    }
     // 正在按旧配置建立的连接也作废：建好后不进缓存，直接断开（见 getLive 里 connecting !== entry 的分支）
     this.connecting = undefined;
     this.closeLive();

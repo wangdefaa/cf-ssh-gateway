@@ -6,6 +6,7 @@ import {
   execCommand,
   listAudit,
   listConnections,
+  listHostCas,
   listKnownHosts,
   probeHost,
   testConnection,
@@ -29,9 +30,10 @@ import {
   swapContent,
   toast,
 } from '../dom.js';
-import { openHostKeyModal, renderProbePanel } from '../hostkey.js';
+import { hostCaFor, openHostKeyModal, renderProbePanel } from '../hostkey.js';
 import { t } from '../i18n.js';
 import { renderLedger } from '../ledger.js';
+import { osIcon } from '../os-icons.js';
 
 // 本页命令面板的内存历史：按机器名保存最近 20 条，退出登录时清空
 const execHistoryByMachine = new Map();
@@ -79,8 +81,8 @@ export function renderMachineDetail(container, ctx) {
 
   // 机器信息很快回来时不闪「加载中」。最近操作在页面画出来以后单独加载（见 renderDetail 里的 refreshAudit）
   const loadAll = loadInto(root, {
-    load: () => Promise.all([listConnections(), listKnownHosts()]),
-    render: ([conns, knownHosts]) => {
+    load: () => Promise.all([listConnections(), listKnownHosts(), listHostCas().catch(() => [])]),
+    render: ([conns, knownHosts, hostCas]) => {
       const conn = (Array.isArray(conns) ? conns : []).find((c) => c.name === name);
       if (!conn) {
         return h(
@@ -97,13 +99,14 @@ export function renderMachineDetail(container, ctx) {
       const matchedHosts = (Array.isArray(knownHosts) ? knownHosts : []).filter(
         (kh) => kh.host === conn.host && kh.port === conn.port,
       );
-      renderDetail(conn, matchedHosts);
+      renderDetail(conn, matchedHosts, hostCaFor(conn.host, hostCas));
     },
     isCurrent: stillHere,
     card: true,
   });
 
-  function renderDetail(conn, initialKnownHosts) {
+  /** hostCa：负责这个主机名的主机 CA（没登记指纹时，主机出示它签的证书也能连） */
+  function renderDetail(conn, initialKnownHosts, hostCa) {
     clear(root);
 
     let knownHosts = initialKnownHosts;
@@ -153,6 +156,15 @@ export function renderMachineDetail(container, ctx) {
             'div',
             { class: 'row-actions' },
             h('span', { class: 'badge badge-warning' }, t('未登记')),
+            hostCa
+              ? h(
+                  'span',
+                  { class: 'text-subtle small' },
+                  ...richText(t('主机出示 {ca} 签发的证书时可以连'), {
+                    ca: h('a', { href: '#/known-hosts', class: 'mono' }, hostCa.name),
+                  }),
+                )
+              : null,
           ),
         );
         return;
@@ -182,13 +194,17 @@ export function renderMachineDetail(container, ctx) {
     // 头部操作
     const testBtn = iconButton('plug', t('测试连接'), () => runTestConnection(), { bordered: true });
 
-    // 上一次的结果留到这一次有结果才换
-    async function runTestConnection() {
-      const done = busyAfter(testBtn, t('测试中…'));
+    // 上一次的结果留到这一次有结果才换。测试时顺带读系统和架构；「刷新系统信息」也走这里，转圈的是它自己
+    async function runTestConnection(btn = testBtn) {
+      const done = busyAfter(btn, t('测试中…'));
       try {
-        const res = await testConnection(conn.name);
+        const res = await testConnection(conn.name, { sysinfo: true });
         await done();
         if (!stillHere()) return;
+        if (res.sysinfo) {
+          conn.sysinfo = res.sysinfo;
+          renderSysinfo();
+        }
         testResult.show(
           [
             h('div', { class: 'alert-title' }, t('连接测试成功')),
@@ -206,6 +222,15 @@ export function renderMachineDetail(container, ctx) {
                     keyType: h('code', { class: 'mono-inline' }, res.keyType),
                   }),
             ),
+            res.hostCa
+              ? h(
+                  'div',
+                  { class: 'alert-body' },
+                  ...richText(t('由主机 CA {ca} 的证书验证通过，未单独登记指纹'), {
+                    ca: h('a', { href: '#/known-hosts', class: 'mono' }, res.hostCa),
+                  }),
+                )
+              : null,
           ],
           'success',
         );
@@ -389,7 +414,13 @@ export function renderMachineDetail(container, ctx) {
       conn.authType === 'password'
         ? t('密码')
         : conn.keyId
-          ? h('span', null, ...richText(t('密钥库：{key}'), { key: h('a', { href: '#/keys' }, conn.keyName || conn.keyId) }))
+          ? h(
+              'span',
+              null,
+              ...richText(conn.keyCert ? t('密钥库：{key}，签发短期证书') : t('密钥库：{key}'), {
+                key: h('a', { href: '#/keys' }, conn.keyName || conn.keyId),
+              }),
+            )
           : t('直接保存的私钥');
 
     function renderRegexList(list) {
@@ -444,6 +475,30 @@ export function renderMachineDetail(container, ctx) {
       );
     }
 
+    // 系统和架构：测试连接时读到的（见 sysinfo.ts），没读过时只放一个刷新按钮
+    const sysOsDd = h('dd', null);
+    const sysArchDd = h('dd', null);
+    const sysRefreshBtn = iconButton('refresh', t('刷新系统信息'), () => runTestConnection(sysRefreshBtn), { size: 14 });
+
+    function renderSysinfo() {
+      const info = conn.sysinfo || null;
+      const subtle = (text) => h('span', { class: 'text-subtle' }, text);
+      const os = info && info.os;
+      const osText = os
+        ? h('span', { dataset: { tip: t('读取于 {time}', { time: formatTime(info.at) }) } }, os.pretty || os.name)
+        : subtle(info ? t('未读到（无 /etc/os-release）') : t('未读取（测试连接时获取）'));
+      swapContent(sysOsDd, h('span', { class: 'sysinfo-line' }, os ? osIcon(os, 16) : null, osText, sysRefreshBtn));
+      const arch = !info
+        ? subtle(t('还没读取'))
+        : info.arch
+          ? h('span', { class: 'mono' }, info.arch)
+          : info.archNote === 'denied'
+            ? subtle(t('命令名单不允许执行 uname -m'))
+            : subtle(t('没读到'));
+      swapContent(sysArchDd, arch);
+    }
+    renderSysinfo();
+
     const infoCard = h(
       'section',
       { class: 'card' },
@@ -456,6 +511,10 @@ export function renderMachineDetail(container, ctx) {
           { class: 'kv-grid' },
           h('dt', null, t('认证方式')),
           h('dd', null, authNode),
+          h('dt', null, t('系统')),
+          sysOsDd,
+          h('dt', null, t('架构')),
+          sysArchDd,
           h('dt', null, t('路线')),
           h('dd', null, renderRouteNode(conn.jumpHosts, conn.network)),
           h('dt', null, t('提权')),

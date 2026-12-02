@@ -1,5 +1,6 @@
 // API Token 管理页：查看、签发（仅展示一次明文）、修改范围（能访问的机器、命令黑白名单）、有效期和次数上限、吊销
 
+import { actorLabel } from '../actor.js';
 import { createToken, listConnections, listTokens, revokeToken, updateToken } from '../api.js';
 import {
   alertSlot,
@@ -554,7 +555,7 @@ export function renderTokens(container, ctx) {
           'span',
           { class: 'label-with-tip' },
           h('label', { class: 'field-label', for: 'token-expiry' }, t('有效期')),
-          infoTip(t('到期后请求返回 401「token 已过期」。可以随时回来延长，或者给不过期的令牌设上到期时间。')),
+          infoTip(t('到期后自动失效，可随时回来延长或补设。')),
         ),
         h('div', { class: 'token-limit-row' }, expirySelect, expiryBox),
         expiryHint,
@@ -567,7 +568,7 @@ export function renderTokens(container, ctx) {
           'span',
           { class: 'field-label label-with-tip' },
           t('次数上限'),
-          infoTip(t('执行命令、传文件、登记指纹各算一次，列机器不算。次数用完后列目录也会被拒。')),
+          infoTip(t('执行命令（含后台命令）、文件操作、登记指纹各计一次，列机器不计；用完后列目录也会被拒。')),
         ),
         h(
           'div',
@@ -827,7 +828,7 @@ export function renderTokens(container, ctx) {
                       ? h('span', { class: 'text-subtle' }, '—')
                       : [
                           h('div', { class: 'mono nowrap small' }, formatTime(tok.createdAt)),
-                          tok.createdBy ? h('div', { class: 'text-subtle small' }, tok.createdBy) : null,
+                          tok.createdBy ? h('div', { class: 'text-subtle small' }, actorLabel(tok.createdBy)) : null,
                         ],
                   ),
                   h(

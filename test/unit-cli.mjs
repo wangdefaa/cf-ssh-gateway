@@ -164,11 +164,11 @@ try {
   // ================================================================
   console.log('\n基础命令与帮助');
   // ================================================================
-  await t('--version 与 -v 输出 0.3.0', async () => {
+  await t('--version 与 -v 输出 0.5.0', async () => {
     for (const flag of ['--version', '-v']) {
       const r = await runCli([flag], { config: null });
       assert.equal(r.code, 0);
-      assert.equal(r.stdout, '0.3.0\n');
+      assert.equal(r.stdout, '0.5.0\n');
       assert.equal(r.stderr, '');
     }
   });
@@ -176,7 +176,7 @@ try {
   await t('--help、-h、help、无参数、exec --help 输出总帮助', async () => {
     const base = await runCli(['--help'], { config: null });
     assert.equal(base.code, 0);
-    assert.ok(base.stdout.startsWith('cfssh 0.3.0 —— cf-ssh-gateway 命令行客户端\n'));
+    assert.ok(base.stdout.startsWith('cfssh 0.5.0 —— cf-ssh-gateway 命令行客户端\n'));
     assert.ok(base.stdout.includes('环境变量 CFSSH_URL / CFSSH_TOKEN'));
     assert.equal(base.stderr, '');
     for (const args of [['-h'], ['help'], [], ['exec', '--help'], ['upload', '--help']]) {
@@ -319,7 +319,7 @@ try {
     assert.equal(r.code, 0, r.stderr);
     assert.equal(recorded.length, 1);
     assert.equal(recorded[0].headers['authorization'], `Bearer ${envToken}`);
-    assert.equal(recorded[0].headers['user-agent'], 'cfssh/0.3.0');
+    assert.equal(recorded[0].headers['user-agent'], 'cfssh/0.5.0');
   });
 
   await t('缺 token / 配置文件 JSON 损坏', async () => {
@@ -1403,8 +1403,12 @@ try {
     assert.equal(r.code, 1);
     assert.equal(r.stderr, `配置已存在: ${cfgFile}（覆盖请加 --force）\n`);
 
-    // 故意改松权限为 0644，再 --force 覆盖，权限应恢复为 0600
+    // 故意改松权限为 0644，再 --force 覆盖，权限应恢复为 0600；文件里手工加的别的设置照旧，只换 url 和 token
     fs.chmodSync(cfgFile, 0o644);
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({ url: 'https://gw.example.com', token: initToken, accessClientId: 'id.access', accessClientSecret: 's'.repeat(40) }),
+    );
     const initToken2 = 'u'.repeat(40);
     r = await runCli(['init', '--url', 'https://gw2.example.com', '--token-stdin', '--force', '--config', cfgFile], {
       config: null,
@@ -1415,7 +1419,18 @@ try {
     assert.deepEqual(JSON.parse(fs.readFileSync(cfgFile, 'utf8')), {
       url: 'https://gw2.example.com',
       token: initToken2,
+      accessClientId: 'id.access',
+      accessClientSecret: 's'.repeat(40),
     });
+
+    // 原文件不是合法 JSON：--force 照样能写，当成没有旧设置
+    fs.writeFileSync(cfgFile, '{ not json');
+    r = await runCli(['init', '--url', 'https://gw2.example.com', '--token-stdin', '--force', '--config', cfgFile], {
+      config: null,
+      input: initToken2,
+    });
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(cfgFile, 'utf8')), { url: 'https://gw2.example.com', token: initToken2 });
   });
 
   // ================================================================
@@ -1563,6 +1578,77 @@ print('CERT_HINT_OK')
     });
     assert.equal(r.code, 130, `code=${r.code} signal=${r.signal} stderr=${r.stderr}`);
     assert.equal(r.stderr, '');
+  });
+
+  // ================================================================
+  console.log('\n任务');
+  // ================================================================
+  await t('run start / end：请求体和输出；目的可以是多个词或 --purpose；用法错误', async () => {
+    resetMock((rec, _req, res) => sendJson(res, 201, { run: 42, idleTimeoutMs: 900000, maxDurationMs: 14400000, maxSteps: 500 }));
+    let r = await runCli(['run', 'start', 'web', '升级', 'nginx']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(recorded[0].method, 'POST');
+    assert.equal(recorded[0].path, '/v1/runs');
+    assert.deepEqual(recorded[0].json, { connection: 'web', purpose: '升级 nginx' });
+    assert.equal(JSON.parse(r.stdout).run, 42);
+
+    resetMock((rec, _req, res) => sendJson(res, 201, { run: 43 }));
+    r = await runCli(['run', 'start', '-c', 'web', '--purpose', '查日志']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(recorded[0].json, { connection: 'web', purpose: '查日志' });
+
+    resetMock((rec, _req, res) => sendJson(res, 201, { run: 44 }));
+    r = await runCli(['run', 'start', 'web']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(recorded[0].json, { connection: 'web' });
+
+    resetMock((rec, _req, res) => sendJson(res, 200, { run: 42, steps: 3, failed: 1, denied: 0, reason: 'end', durationMs: 1200 }));
+    r = await runCli(['run', 'end', '42']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(recorded[0].path, '/v1/runs/end');
+    assert.deepEqual(recorded[0].json, { run: 42 });
+    assert.equal(JSON.parse(r.stdout).failed, 1);
+
+    resetMock((rec, _req, res) => sendJson(res, 200, {}));
+    for (const argv of [['run'], ['run', 'start'], ['run', 'end'], ['run', 'end', 'abc'], ['run', 'end', '0'], ['run', 'stop', '1']]) {
+      r = await runCli(argv);
+      assert.equal(r.code, 1, argv.join(' '));
+    }
+    assert.equal(recorded.length, 0, '用法错误时不发请求');
+  });
+
+  await t('--run：exec 请求体、上传的准备和分块、下载都带上任务 id；不是正整数时报错', async () => {
+    resetMock((rec, _req, res) => sendJson(res, 200, { exitCode: 0, stdout: '', stderr: '' }));
+    let r = await runCli(['exec', '--run', '42', 'web', 'uptime']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(recorded[0].json, { connection: 'web', command: 'uptime', timeoutMs: 30000, run: 42 });
+
+    r = await runCli(['exec', '--run', 'x1', 'web', 'uptime']);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /任务 id 必须是/);
+
+    const f = path.join(TMP, 'up-run.txt');
+    fs.writeFileSync(f, 'run');
+    resetMock((rec, _req, res) => {
+      if (rec.path === '/v1/upload/prepare') return sendJson(res, 200, { offset: 0 });
+      if (rec.path === '/v1/upload') return sendJson(res, 200, { offset: rec.body.length });
+      return sendJson(res, 404, { error: 'unexpected' });
+    });
+    r = await runCli(['upload', '--run', '42', 'web', f, '/r/up-run.txt']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(recorded[0].json.run, 42);
+    assert.equal(recorded[1].query.run, '42');
+
+    const dlDir = path.join(TMP, 'dl-run');
+    fs.mkdirSync(dlDir, { recursive: true });
+    const payload = Buffer.from('run');
+    resetMock((rec, _req, res) => {
+      res.writeHead(200, { 'content-length': String(payload.length), 'x-file-size': String(payload.length), 'x-file-mtime': '1700000000123' });
+      res.end(payload);
+    });
+    r = await runCli(['download', '--run', '42', 'web', '/r/a.txt', 'a.txt'], { cwd: dlDir });
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(recorded[0].query.run, '42');
   });
 
   // ================================================================

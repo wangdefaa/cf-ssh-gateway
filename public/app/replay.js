@@ -21,6 +21,7 @@ import {
   renderLoading,
   svgIcon,
 } from './dom.js';
+import { actorLabel } from './actor.js';
 import { t } from './i18n.js';
 import { afterAnimations, animateHeight, cssMs } from './motion.js';
 import { onThemeChange } from './prefs.js';
@@ -49,6 +50,8 @@ const FONT_BASE = 13;
 const SCROLLBACK = 0;
 // 跟随光标时，光标离画面框边缘至少留这么多行、列
 const FOLLOW_MARGIN = 2;
+// 画面框至少这么多行高（内容很少时也不会扁成一条）
+const MIN_STAGE_ROWS = 8;
 // 搜索：输入停顿多久才搜（和审计页的搜索框一样），最多列出多少处
 const SEARCH_DELAY = 300;
 const SEARCH_MAX = 200;
@@ -604,6 +607,78 @@ async function listCommands(parent) {
   }
 }
 
+/**
+ * 播放器的数据从哪来。录像是这一个；任务回放（run-replay.js）是另一个，在本地把各步拼成同样格式的块。
+ * open() 返回 { chunks, status, ts?, bytes?, note? }；chunk(seq, signal) 返回一块解压好的文字；
+ * commands() 返回进度条上的刻度（{ ts, detail, outcome }）。块数中途变多时调 onMeta（播放器会设上）
+ */
+function recordingSource(id) {
+  let ticket = '';
+  let ticketDeadline = 0;
+  let ticketPromise = null;
+
+  /** 按网关给的过期时间算还剩多久；本机时钟和网关差太多（算出来不合理）时按 10 分钟算 */
+  function take(m) {
+    ticket = String(m.ticket || '');
+    const life = Number(m.ticketExpiresAt) - Date.now();
+    const lifeMs = life > 0 && life < 3_600_000 ? life : 600_000;
+    ticketDeadline = Date.now() + lifeMs - Math.min(TICKET_MARGIN, lifeMs / 2);
+    return m;
+  }
+
+  /** 拿一张能用的票据。快过期时重新打开一次录像（网关会再记一条查看审计），换票据时块数可能变多（录像还没结束） */
+  function ensureTicket() {
+    if (ticket && Date.now() < ticketDeadline) return Promise.resolve(ticket);
+    if (!ticketPromise) {
+      ticketPromise = getRecording(id)
+        .then((m) => {
+          take(m);
+          source.onMeta?.(m);
+          return ticket;
+        })
+        .finally(() => {
+          ticketPromise = null;
+        });
+    }
+    return ticketPromise;
+  }
+
+  const source = {
+    onMeta: null,
+    title: t('终端回放'),
+    hint: t('录像按原样保存、不打码，屏幕上出现过的密码或密钥都在其中。每次打开均记入审计。'),
+    searchLabel: t('在录像的输出里搜索'),
+    copyTooLong: t('录像太长，只复制了前面一部分'),
+    copyPartial: t('录像还没取完，只复制了已取的部分'),
+    searchTooLong: t('录像太长，只搜了前面一部分'),
+    searchPartial: t('录像还没取完，只搜了已取的部分'),
+    progress: (done, total) => t('已取 {done}/{total} 块', { done, total }),
+    loadFailed: (done, total, error) => t('取录像失败（已取 {done}/{total} 块）：{error}', { done, total, error }),
+    /** 打开录像：记审计、拿票据和块数 */
+    open: async () => take(await getRecording(id)),
+    async chunk(seq, signal) {
+      let retried = false;
+      for (;;) {
+        const tk = await ensureTicket();
+        try {
+          const buf = await getRecordingChunk({ id, seq, ticket: tk, signal });
+          return await gunzipText(buf);
+        } catch (err) {
+          // 票据过期或者本机时钟不准：换一张再试一次
+          if (err && err.status === 403 && !retried) {
+            retried = true;
+            if (ticket === tk) ticketDeadline = 0;
+            continue;
+          }
+          throw err;
+        }
+      }
+    },
+    commands: () => listCommands(id),
+  };
+  return source;
+}
+
 /** 输入框、按钮这些自己要用空格的地方，空格不拿来播放暂停（终端的隐藏输入框除外） */
 function ownsSpace(el) {
   return (
@@ -614,17 +689,14 @@ function ownsSpace(el) {
 
 // ---------- 播放器 ----------
 
-/** 打开播放器弹窗看一条 shell 记录的录像 */
-export function openReplay(row) {
+/** 打开播放器弹窗：默认看一条 shell 记录的录像；source 换成别的来源（见 recordingSource）就放别的 */
+export function openReplay(row, source = recordingSource(row.id)) {
   const id = row.id;
   const rec = new Recording();
   let alive = true;
 
   // 取块
   let meta = null;
-  let ticket = '';
-  let ticketDeadline = 0;
-  let ticketPromise = null;
   let loadedSeq = 0;
   let loading = false;
   let controller = null;
@@ -659,6 +731,10 @@ export function openReplay(row) {
   let usedRows = 0;
   let usedRaf = 0;
   let usedApplied = '';
+  // 录像里出现过的最大行数（开头的和中途改过窗口大小的），扫到第几个事件了；画面框最高按它算
+  let rowsSeen = 0;
+  let rowsScanned = 0;
+  let stageApplied = '';
   let unTheme = null;
   let lastPaint = '';
   // 下面那个提示位正显示着什么：'error' 取块出错，'end' 结尾的「后面没录」
@@ -717,14 +793,14 @@ export function openReplay(row) {
     'span',
     { class: 'label-with-tip replay-idle' },
     h('label', { class: 'checkbox-row' }, idleBox, t('跳过空闲')),
-    infoTip(t('两次输出之间超过 2 秒的停顿压成 2 秒，进度条和总时长也按压过的算。')),
+    infoTip(t('超过 2 秒的空闲停顿压缩为 2 秒，总时长同步缩短。')),
   );
 
   const searchInput = h('input', {
     type: 'search',
     class: 'input',
     placeholder: t('搜索输出'),
-    'aria-label': t('在录像的输出里搜索'),
+    'aria-label': source.searchLabel,
     onInput: () => {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(runSearch, SEARCH_DELAY);
@@ -748,11 +824,7 @@ export function openReplay(row) {
     () => rec.text.all(),
     t('复制全部文字'),
     () =>
-      rec.text.full
-        ? t('录像太长，只复制了前面一部分')
-        : meta && !allLoaded()
-          ? t('录像还没取完，只复制了已取的部分')
-          : t('已复制全部文字'),
+      rec.text.full ? source.copyTooLong : meta && !allLoaded() ? source.copyPartial : t('已复制全部文字'),
   );
   copyBtn.classList.add('btn-icon-bordered');
 
@@ -771,7 +843,7 @@ export function openReplay(row) {
     { class: 'replay-meta' },
     h('span', { class: 'mono' }, row.connection || '-'),
     h('span', null, formatTime(row.ts)),
-    row.actor ? h('span', null, row.actor) : null,
+    row.actor ? actorLabel(row.actor) : null,
     progressEl,
   );
 
@@ -799,14 +871,16 @@ export function openReplay(row) {
     controls,
     hitsBox,
     statusSlot,
-    h('p', { class: 'field-hint' }, t('录像按原样保存，没有打码，屏幕上出现过的密码、密钥都在里面。每次打开都记进审计。')),
+    h('p', { class: 'field-hint' }, source.hint),
   );
 
-  // 不放底部的「关闭」：右上角的 × 和 Esc 都能关，省下的高度留给终端画面
+  // 和任务详情同一个尺寸；底部只有「关闭」，靠右
+  const closeBtn = h('button', { type: 'button', class: 'btn btn-secondary', onClick: () => modal.close() }, t('关闭'));
   const modal = openModal({
-    title: t('终端回放'),
+    title: source.title,
     size: 'xl',
     body,
+    footer: [closeBtn],
     onClose: () => cleanup(),
   });
   const dialog = modal.el;
@@ -830,6 +904,10 @@ export function openReplay(row) {
     if (alive && !term && !stage.firstChild) stage.replaceChildren(renderLoading());
   }, cssMs('--busy-delay', 200));
 
+  // 来源中途换票据、块数变多时告诉播放器
+  source.onMeta = (m) => {
+    if (alive) applyMeta(m);
+  };
   paint();
   start();
   return modal;
@@ -839,52 +917,15 @@ export function openReplay(row) {
   function applyMeta(m) {
     // 换票据时块数可能变多（录像还没结束），按新的接着取
     meta = { ...m, chunks: Math.max(Number(m.chunks) || 0, meta ? meta.chunks : 0) };
-    ticket = String(m.ticket || '');
-    // 按网关给的过期时间算还剩多久；本机时钟和网关差太多（算出来不合理）时按 10 分钟算
-    const life = Number(m.ticketExpiresAt) - Date.now();
-    const lifeMs = life > 0 && life < 3_600_000 ? life : 600_000;
-    ticketDeadline = Date.now() + lifeMs - Math.min(TICKET_MARGIN, lifeMs / 2);
+  }
+  function fetchChunk(seq, signal) {
+    return source.chunk(seq, signal);
   }
 
-  /** 拿一张能用的票据。快过期时重新打开一次录像（网关会再记一条查看审计） */
-  function ensureTicket() {
-    if (ticket && Date.now() < ticketDeadline) return Promise.resolve(ticket);
-    if (!ticketPromise) {
-      ticketPromise = getRecording(id)
-        .then((m) => {
-          applyMeta(m);
-          return ticket;
-        })
-        .finally(() => {
-          ticketPromise = null;
-        });
-    }
-    return ticketPromise;
-  }
-
-  async function fetchChunk(seq, signal) {
-    let retried = false;
-    for (;;) {
-      const tk = await ensureTicket();
-      try {
-        const buf = await getRecordingChunk({ id, seq, ticket: tk, signal });
-        return await gunzipText(buf);
-      } catch (err) {
-        // 票据过期或者本机时钟不准：换一张再试一次
-        if (err && err.status === 403 && !retried) {
-          retried = true;
-          if (ticket === tk) ticketDeadline = 0;
-          continue;
-        }
-        throw err;
-      }
-    }
-  }
-
-  /** 第一步：打开录像（记审计、拿票据和块数），再接着取块 */
+  /** 第一步：打开（录像这时记审计、拿票据和块数），再接着取块 */
   async function start() {
     try {
-      applyMeta(await getRecording(id));
+      applyMeta(await source.open());
     } catch (err) {
       if (!alive) return;
       showStageError(err);
@@ -895,10 +936,14 @@ export function openReplay(row) {
       noteSlot.show(meta.status === 'recording' ? t('这段录像没有正常结束，只有已录的部分') : t('录像中途没存上，只有前面的部分'));
       // 提示展开完再按剩下的高度排一次终端
       afterAnimations(noteSlot).then(scheduleFit);
+    } else if (meta.note) {
+      noteSlot.show(meta.note);
+      afterAnimations(noteSlot).then(scheduleFit);
     }
     const bytes = Number(meta.bytes);
     if (Number.isFinite(bytes) && bytes > 0) metaLine.insertBefore(h('span', null, formatBytes(bytes)), progressEl);
-    listCommands(id)
+    source
+      .commands()
       .then((rows) => {
         if (!alive) return;
         commands = rows;
@@ -967,7 +1012,7 @@ export function openReplay(row) {
 
   function loadErrorContent(err) {
     return [
-      h('span', null, t('取录像失败（已取 {done}/{total} 块）：{error}', { done: loadedSeq, total: meta.chunks, error: err?.message || t('加载失败') })),
+      h('span', null, source.loadFailed(loadedSeq, meta.chunks, err?.message || t('加载失败'))),
       h(
         'button',
         {
@@ -1006,6 +1051,7 @@ export function openReplay(row) {
     }
     paintProgress();
     paintTicks();
+    scheduleFit();
     if (searchInput.value.trim()) runSearch();
     if (wantPlay && !playing && !ended && term && !dragging) play();
     schedule();
@@ -1029,7 +1075,7 @@ export function openReplay(row) {
   function paintProgress() {
     const show = Boolean(meta) && loadedSeq < meta.chunks;
     progressEl.hidden = !show;
-    if (show) progressEl.textContent = t('已取 {done}/{total} 块', { done: loadedSeq, total: meta.chunks });
+    if (show) progressEl.textContent = source.progress(loadedSeq, meta.chunks);
   }
 
   // ---------- 终端 ----------
@@ -1040,7 +1086,7 @@ export function openReplay(row) {
     controls.classList.remove('is-off');
     // 焦点放到播放按钮上：直接按空格就能暂停（焦点还在弹窗本身或关闭按钮上时才挪，用户已经点进别处就不动）
     const active = document.activeElement;
-    if (alive && (!dialog.contains(active) || active === dialog || active === dialog.querySelector('.modal-close'))) {
+    if (alive && (!dialog.contains(active) || active === dialog || active === dialog.querySelector('.modal-close') || active === closeBtn)) {
       playBtn.focus({ preventScroll: true });
     }
     term = new Terminal({
@@ -1075,7 +1121,7 @@ export function openReplay(row) {
   }
 
   /**
-   * 画面框的大小由 CSS 定：宽度和下面的进度条对齐，高度撑满弹窗剩下的部分，不跟着录像变。
+   * 画面框的宽度和下面的进度条对齐，高度按内容定（sizeStage），弹窗放不下时在框里滚动。
    * 终端按录像的行列和固定字号画，放不下就在框里滚动；尺寸变了（窗口、录像里改了大小、上下的提示展开收起）只需要把光标留在视野里
    */
   function scheduleFit() {
@@ -1088,7 +1134,31 @@ export function openReplay(row) {
 
   function fit() {
     if (!term || !alive) return;
+    sizeStage();
     follow();
+  }
+
+  /**
+   * 画面框的高度按内容定：录像的文字有几行就留几行（至少 MIN_STAGE_ROWS 行），最多到录像里最大的行数；
+   * 画面里实际用到的行（全屏程序的画面没有换行）更多时按用到的算。高度写进 --fit-h，弹窗放不下时 CSS 让它缩、在框里滚动
+   */
+  function sizeStage() {
+    const scr = screen.querySelector('.xterm-screen');
+    if (!term || !scr || !term.rows || !scr.offsetHeight) return;
+    rowsSeen = Math.max(rowsSeen, rec.rows);
+    for (; rowsScanned < rec.K.length; rowsScanned++) {
+      if (rec.K[rowsScanned] === 'r') rowsSeen = Math.max(rowsSeen, rec.V[rowsScanned][1]);
+    }
+    const textRows = rec.text.lines.length + 1;
+    const rows = Math.min(rowsSeen, Math.max(MIN_STAGE_ROWS, textRows, usedRows));
+    const rowH = scr.offsetHeight / term.rows;
+    const st = getComputedStyle(stage);
+    // 上下内边距，加上边框和横向滚动条占的高度
+    const extra = parseFloat(st.paddingTop) + parseFloat(st.paddingBottom) + (stage.offsetHeight - stage.clientHeight);
+    const px = `${Math.ceil(rows * rowH + extra)}px`;
+    if (px === stageApplied) return;
+    stageApplied = px;
+    stage.style.setProperty('--fit-h', px);
   }
 
   function scheduleUsed() {
@@ -1124,8 +1194,10 @@ export function openReplay(row) {
         break;
       }
     }
+    const grew = rows > usedRows;
     usedCols = cols;
     usedRows = rows;
+    if (grew) sizeStage();
     // 录像里改过窗口大小时，同样的范围要按新的行列重算
     const key = `${cols}x${rows}@${term.cols}x${term.rows}`;
     if (key === usedApplied) return;
@@ -1558,11 +1630,7 @@ export function openReplay(row) {
         ? t('{n} 处，只列出前 {max} 处', { n: count, max: SEARCH_MAX })
         : t('{n} 处', { n: count });
     // 文字只记了前面一部分，或者还没取完：说清楚搜的范围
-    const scope = rec.text.full
-      ? t('录像太长，只搜了前面一部分')
-      : meta && !allLoaded()
-        ? t('录像还没取完，只搜了已取的部分')
-        : '';
+    const scope = rec.text.full ? source.searchTooLong : meta && !allLoaded() ? source.searchPartial : '';
     hitsHead.replaceChildren(h('span', null, main), scope ? h('span', { class: 'replay-hits-note' }, scope) : '');
     const nodes = hits.map((hit) => {
       const at = rawToPos(hit.time);

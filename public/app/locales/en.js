@@ -282,7 +282,7 @@ export default {
   '白名单 {n}': 'Allowlist {n}',
   '黑名单 {n}': 'Denylist {n}',
   '网关 → {hops} → {target}': 'Gateway → {hops} → {target}',
-  '网关 → 隧道 {network} → {target}': 'Gateway → tunnel {network} → {target}',
+  '经 VPC 网络 {network} → {target}': 'Via VPC network {network} → {target}',
   '经网络 {network}': 'via {network}',
   '经网络 {network}（Workers VPC）': 'via network {network} (Workers VPC)',
   '经 {hop}': 'via {hop}',
@@ -350,6 +350,7 @@ export default {
   '信号 {signal}': 'Signal {signal}',
   已超时: 'Timed out',
   异常关闭: 'Closed abnormally',
+  已停止: 'Stopped',
   '输出已截断（超 2 MiB）': 'Output truncated (> 2 MiB)',
   '耗时 {duration}': 'Elapsed {duration}',
   '复制 stdout': 'Copy stdout',
@@ -378,12 +379,12 @@ export default {
   '已达上限（最多 {n} 台）': 'Limit reached (max {n})',
   没有其他机器: 'No other machines',
   没有可添加的机器: 'No machines available',
-  '经跳板：主机地址按最后一台跳板那边的网络填，比如内网地址。每台跳板用它自己的凭据和指纹记录；跳板自己配的跳板不生效。':
-    'Via jump host: enter the host address as reachable from the last jump host (e.g. a private IP). Each jump host uses its own credentials and fingerprint; jump hosts configured on a jump host itself are ignored.',
-  '经 VPC：经 Cloudflare Tunnel（Workers VPC）连到隧道那头的网络，主机地址按那边的网络填，比如内网地址，或者 127.0.0.1（连接器所在的机器）。':
-    'Via VPC: connects through a Cloudflare Tunnel (Workers VPC) to the network on its far side. Enter the host address as seen from there, such as a private address, or 127.0.0.1 (the machine running the connector).',
-  '还没配置 VPC 网络：在 {config} 的 {key} 里加绑定，重新部署后才能选，见部署文档。':
-    'No VPC network is configured yet: add a binding under {key} in {config} and redeploy, then it can be selected. See the deployment docs.',
+  '经跳板：主机地址按最后一级跳板的网络填；各跳板用各自凭据和指纹，跳板自身的跳板不递归。':
+    'Via jump host: enter the host address reachable from the last jump host. Each jump uses its own credentials and fingerprint; jump chains do not recurse.',
+  '经 VPC：经 Cloudflare Tunnel 连内网，地址按连接器一侧填（含连接器本机 127.0.0.1）。':
+    'Via VPC: connects to a private network over Cloudflare Tunnel; enter the address reachable from the connector (including 127.0.0.1 on the connector itself).',
+  '还没配置 VPC 网络：在 {config} 的 {key} 加绑定，或在设置页配置（需开启 Access）。':
+    'No VPC network configured yet: add a binding under {key} in {config}, or configure it in Settings (requires Access).',
   '还没配置 VPC 网络': 'No VPC network configured yet',
   留空表示沿用原密码: 'Leave blank to keep current password',
   '输入 SSH 登录密码': 'Enter SSH password',
@@ -392,8 +393,7 @@ export default {
   '{name}（当前使用）': '{name} (in use)',
   留空沿用原私钥: 'Leave blank to keep current private key',
   '可选，若私钥加密保护则填写口令': 'Optional; enter if the private key is passphrase-protected',
-  '已读取本地文件：{name}（仅填充到文本框，不上传文件）':
-    'Loaded local file: {name} (filled into the text box only; file is not uploaded)',
+  '已读取 {name}（仅填入文本框）': 'Loaded {name} (filled into text box only)',
   读取本地私钥文件失败: 'Failed to read local private key file',
   从本地文件读取私钥: 'Load private key from file',
   '已保存，留空不改': 'Saved; leave blank to keep',
@@ -403,8 +403,8 @@ export default {
   清除: 'Clear',
   '改了主机、端口、用户名、网络或跳板，已保存的提权密码需重新输入或点「清除」。':
     'Changing host, port, username, network, or jump hosts requires re-entering saved privilege escalation passwords or clicking Clear.',
-  '这台机器是 {machines} 的跳板。改了主机、端口、用户名或网络，它们用密码或粘贴私钥登录的，要重新填写凭据（用密钥库的不受影响）。':
-    'This machine is a jump host for {machines}. Changing host, port, username, or network will require re-entering credentials on those using a password or pasted private key (key vault keys are unaffected).',
+  '这台机器正被 {machines} 用作跳板；修改主机、端口、用户名或网络会使其中非密钥库凭据失效，需重填。':
+    'Used as a jump host by {machines}. Changing host, port, username, or network invalidates their non-vault credentials and requires re-entry.',
   'sudo 目标用户': 'sudo target user',
   'sudo 密码': 'sudo password',
   '已保存，留空不改；清除后只能用免密 sudo': 'Saved; leave blank to keep. Clearing requires passwordless sudo.',
@@ -412,8 +412,8 @@ export default {
   'su 目标用户': 'su target user',
   'su 密码': 'su password',
   '目标用户的密码；SSH 用户本身是 root 时不用填': "Target user's password; not needed if SSH user is root",
-  '存在这里的密码，能在这台机器上执行命令的人（包括令牌）都有办法截获。优先给这个账号配免密 sudo 规则。':
-    'Anyone who can run commands on this machine (including via tokens) can potentially intercept passwords stored here. Prefer passwordless sudo rules instead.',
+  '能在这台机器跑命令的人（含令牌）都可能截获保存的提权密码，优先配免密 sudo。':
+    'Anyone who can run commands on this machine (including tokens) can capture a saved privilege password. Prefer passwordless sudo.',
   白名单: 'Allowlist',
   '只管命令面板、CLI 和 MCP，网页终端不受限；有白名单时文件接口也关闭。':
     'Applies to the command panel, CLI, and MCP only; the web terminal is unrestricted. File APIs are disabled when an allowlist is set.',
@@ -521,10 +521,9 @@ export default {
   },
   审计记录: 'Audit log',
   保留期限: 'Retention period',
-  '每天北京时间 03:00 清理超过期限的记录，终端会话里记下的命令一起清理。每天最多处理 {n} 条，积压多的分几天完成，免得占满免费版的数据库写入额度。': {
-    one: 'Records past the retention period (including terminal commands) are cleaned up daily at 03:00 UTC+8 (19:00 UTC). Up to 1 record is processed per day so backlogs clear over multiple days without exhausting free-tier database write quotas.',
-    other:
-      'Records past the retention period (including terminal commands) are cleaned up daily at 03:00 UTC+8 (19:00 UTC). Up to {n} records are processed per day so backlogs clear over multiple days without exhausting free-tier database write quotas.',
+  '每天北京时间 03:00 清理超期记录（含终端子记录），单次最多 {n} 条，积压分日清理。': {
+    one: 'Prunes expired logs (including terminal commands) daily at 03:00 UTC+8 (19:00 UTC), up to 1 row per run; backlogs clear over multiple days.',
+    other: 'Prunes expired logs (including terminal commands) daily at 03:00 UTC+8 (19:00 UTC), up to {n} rows per run; backlogs clear over multiple days.',
   },
   上次清理: 'Last cleanup',
   上次修改: 'Last updated',
@@ -615,8 +614,7 @@ export default {
   '90 天': '90 days',
   自定义: 'Custom',
   '到 {time} 为止': 'Until {time}',
-  '到期后请求返回 401「token 已过期」。可以随时回来延长，或者给不过期的令牌设上到期时间。':
-    'After it expires, requests get 401 "Token has expired". You can come back any time to extend it, or to set an expiry on a token that never expires.',
+  '到期后自动失效，可随时回来延长或补设。': 'Stops working once expired; extend or set an expiry anytime.',
   '已过期，改到以后的时间就能接着用。': 'Expired. Set a later time to use it again.',
   按本机时区填写: 'In your local time zone',
   请选择到期时间: 'Choose an expiry time',
@@ -628,8 +626,8 @@ export default {
   不限: 'Unlimited',
   限制次数: 'Limited',
   '已用 {n} 次': { one: 'Used once', other: 'Used {n} times' },
-  '执行命令、传文件、登记指纹各算一次，列机器不算。次数用完后列目录也会被拒。':
-    'Each command, file transfer, or host key registration counts once; listing machines does not. Once the uses run out, listing directories is denied too.',
+  '执行命令（含后台命令）、文件操作、登记指纹各计一次，列机器不计；用完后列目录也会被拒。':
+    'Commands (including background jobs), file ops, and host key trust count once each; listing machines does not. Directory listing is denied once exhausted.',
   到期: 'Expires',
   用量: 'Usage',
   // 审计页的筛选和导出
@@ -637,8 +635,10 @@ export default {
   机器变更: 'Machine changes',
   密钥变更: 'Key changes',
   令牌变更: 'Token changes',
+  '主机 CA 变更': 'Host CA changes',
   设置变更: 'Settings changes',
   审计清理和导出: 'Audit cleanup and export',
+  下载归档: 'Download archive',
   全部结果: 'All results',
   成功: 'Succeeded',
   '24 小时': '24 hours',
@@ -652,6 +652,23 @@ export default {
   到: 'To',
   时间: 'Time',
   身份: 'Identity',
+  显示名: 'Display name',
+  身份别名: 'Identity aliases',
+  添加别名: 'Add alias',
+  还没有身份别名: 'No identity aliases yet',
+  '把 Cloudflare Access 邮箱或服务令牌 ID 显示为易读的名称，悬停可看原身份；仅影响页面展示，审计、筛选和导出保留原值。':
+    'Display Cloudflare Access emails and service token IDs with friendlier names (hover for the original). Display only; audit logs, filters, and exports keep the original.',
+  'Cloudflare Access 邮箱，或以 .access 结尾的服务令牌 ID（审计页悬停 Access 标签可查看），不区分大小写。':
+    'Cloudflare Access email or service token ID ending in .access (hover the Access tag on Audit to view). Case-insensitive.',
+  '例如 小王、CI': 'e.g. Alice, CI',
+  身份和显示名都要填: 'Identity and display name are both required',
+  '{identity} 已有别名，请直接编辑原条目': '{identity} already has an alias; edit the existing entry instead',
+  '已设置：{identity} → {name}': 'Alias saved: {identity} → {name}',
+  修改身份别名: 'Edit identity alias',
+  添加身份别名: 'Add identity alias',
+  删除身份别名: 'Delete identity alias',
+  '删除后恢复显示原始身份。': 'Pages will show the original identity again.',
+  '已删除 {identity} 的别名': 'Deleted alias for {identity}',
   动作: 'Action',
   结果: 'Result',
   没有符合条件的记录: 'No matching records',
@@ -695,8 +712,8 @@ export default {
   },
   '下载中…': 'Downloading…',
   下载失败: 'Download failed',
-  '未配置 R2 桶，清理时会直接删除超期审计记录。要开启归档，请在 {config} 中配置 {r2}（绑定名 {binding}），建桶后重新部署，详见部署文档 {doc}。':
-    'No R2 bucket is configured, so scheduled cleanups delete expired audit logs directly. To enable archiving, add {r2} (binding {binding}) to {config}, create the bucket, and redeploy. See {doc}.',
+  '未绑定 R2 桶 {binding}。请在 {config} 中配置 {r2} 并重新部署（见 {doc}）。':
+    'R2 bucket {binding} is not bound. Configure {r2} in {config} and redeploy (see {doc}).',
   '每个文件是一批审计记录（.jsonl.gz，每行一条原文），新的在前。下载会记进审计。':
     'Each file is one batch of audit log entries (.jsonl.gz, one raw entry per line), newest first. Downloads are recorded in the audit log.',
   还没有归档文件: 'No archive files yet',
@@ -735,12 +752,10 @@ export default {
   // 命令输出和终端录像（设置页、审计页）
   命令输出和终端录像: 'Command output and terminal recordings',
   保存命令的输出: 'Save command output',
-  '启用后，命令面板、cfssh 和 MCP 执行的命令，输出（stdout 和 stderr）加密存进 R2 桶，在审计页的记录上点「查看输出」。网页终端由下面的「录制网页终端」管，文件传输不保存。':
-    'When on, the output (stdout and stderr) of commands run from the command panel, cfssh, and MCP is encrypted and saved to the R2 bucket. Click "View output" on a record on the Audit page to see it. Web terminals are covered by "Record web terminals" below; file transfers are not saved.',
-  '输出按原样保存，不打码，里面可能有密码、密钥之类的内容。只有管理员能看，每次查看都记审计。一条命令最多存压缩后 {size}，超过的只留开头和结尾。':
-    'Output is saved as is, without redaction, and may contain passwords, keys, and similar secrets. Only admins can view it, and every view is recorded in the audit log. Up to {size} (compressed) is saved per command; beyond that only the beginning and the end are kept.',
-  '未配置 R2 桶，不能保存命令输出。要启用留存，请在 {config} 中配置 {r2}（绑定名 {binding}），建桶后重新部署，详见部署文档 {doc}。':
-    'No R2 bucket is configured, so command output cannot be saved. To turn this on, add {r2} (binding {binding}) to {config}, create the bucket, and redeploy. See {doc}.',
+  '启用后加密保存命令面板、cfssh 和 MCP 执行的 stdout / stderr，在审计页查看（不含终端和文件传输）。':
+    'Encrypts and saves stdout/stderr from the command panel, cfssh, and MCP for viewing on the Audit page (excludes terminals and file transfers).',
+  '仅管理员可见，每次查看记审计；单条上限压缩后 {size}，超限仅留头尾。':
+    'Admin-only, audited on view; up to {size} compressed per command (head and tail kept if larger).',
   '输出不打码，可能带着密码和密钥。': 'Output is not redacted and may contain passwords and keys.',
   '留存和录像都已停用，不再保存新的。存过的照样按期限清理：每天北京时间 03:00 删除超过 {n} 天的。': {
     one: 'Output retention and recording are both off, so nothing new is saved. What was already saved is still cleaned up: anything older than 1 day is deleted daily at 03:00 UTC+8 (19:00 UTC).',
@@ -756,14 +771,10 @@ export default {
   },
   录制网页终端: 'Record web terminals',
   '录像不打码，屏幕上出现过的密码和密钥都会录进去。': 'Recordings are not redacted. Any password or key shown on screen is recorded.',
-  '未配置 R2 桶，不能录制终端。要启用录像，请在 {config} 中配置 {r2}（绑定名 {binding}），建桶后重新部署，详见部署文档 {doc}。':
-    'No R2 bucket is configured, so terminals cannot be recorded. To turn this on, add {r2} (binding {binding}) to {config}, create the bucket, and redeploy. See {doc}.',
-  '启用后，网页终端里显示的内容（输出和窗口大小变化）加密存进 R2 桶，在审计页的终端记录上点「回放」。只对之后打开的终端生效。':
-    'When on, what a web terminal shows (its output and window size changes) is encrypted and saved to the R2 bucket. Click "Replay" on a terminal record on the Audit page to watch it. Only terminals opened afterwards are recorded.',
-  '不录键盘输入，输入的命令照旧记在审计里。命令面板、cfssh、MCP 的命令不算终端，它们的输出由上面的开关管。':
-    'Keyboard input is not recorded; the commands typed are still in the audit log as before. Commands from the command panel, cfssh, and MCP are not terminals; their output is covered by the switch above.',
-  '录像按原样保存，不打码，屏幕上出现过的密码、密钥都在里面。一个终端最多存压缩后 {size}，超过的后面不再录，终端照常能用。':
-    'Recordings are saved as is, without redaction, so any password or key shown on screen is in them. Up to {size} (compressed) is saved per terminal; past that, recording stops and the terminal keeps working.',
+  '启用后录制之后新开的网页终端输出和窗口变化（不录按键），在审计页回放。':
+    'Records output and resizes (not keystrokes) for newly opened web terminals for replay on the Audit page.',
+  '仅管理员可见，每次打开记审计；单段上限压缩后 {size}，超限或写入失败不影响终端使用。':
+    'Admin-only, audited on open; up to {size} compressed per session, and caps or write errors never disrupt the terminal.',
   '启用终端录像？': 'Turn on terminal recording?',
   '启用后，网页终端的输出会加密存进 R2 桶，管理员能在审计页回放。录像按原样保存，不打码，屏幕上出现过的密码、密钥都会录进去。':
     'When on, web terminal output is encrypted and saved to the R2 bucket, and admins can replay it on the Audit page. Recordings are saved as is, without redaction, so any password or key shown on screen is recorded.',
@@ -824,8 +835,8 @@ export default {
   '中间省略 {size}': '{size} omitted in the middle',
   '输出超过了单次保存的上限，只存了每一路的开头和结尾，中间的没有存。':
     'The output exceeded the per-command limit, so only the beginning and the end of each stream were saved. The middle was not saved.',
-  '输出按原样保存，没有打码，里面可能有密码、密钥之类的内容。每次查看都记进审计。':
-    'Output is saved as is, without redaction, and may contain passwords, keys, and similar secrets. Every view is recorded in the audit log.',
+  '输出按原样保存、不打码，可能包含密码或密钥。每次查看均记入审计。':
+    'Output is saved verbatim without redaction and may contain passwords or keys. Every view is audited.',
 
   // 终端录像（审计页的回放、终端页的标记）
   回放: 'Replay',
@@ -850,16 +861,16 @@ export default {
   命令刻度: 'Command markers',
   倍速: 'Speed',
   跳过空闲: 'Skip idle time',
-  '两次输出之间超过 2 秒的停顿压成 2 秒，进度条和总时长也按压过的算。':
-    'Pauses longer than 2 seconds between outputs are shortened to 2 seconds. The progress bar and total length use the shortened time.',
+  '超过 2 秒的空闲停顿压缩为 2 秒，总时长同步缩短。':
+    'Idle pauses longer than 2s are compressed to 2s, shortening the total duration accordingly.',
   搜索输出: 'Search output',
   在录像的输出里搜索: 'Search the recorded output',
   复制全部文字: 'Copy all text',
   已复制全部文字: 'All text copied',
   '录像太长，只复制了前面一部分': 'Copied only the first part; the recording is too long',
   '录像还没取完，只复制了已取的部分': 'Copied only the part loaded so far',
-  '录像按原样保存，没有打码，屏幕上出现过的密码、密钥都在里面。每次打开都记进审计。':
-    'Recordings are saved as is, without redaction, so any password or key shown on screen is in them. Every time a recording is opened, it is recorded in the audit log.',
+  '录像按原样保存、不打码，屏幕上出现过的密码或密钥都在其中。每次打开均记入审计。':
+    'Recordings are saved verbatim without redaction, including any passwords or keys shown on screen. Every open is audited.',
   '这段录像没有正常结束，只有已录的部分': 'This recording did not end normally. Only the part recorded so far is available.',
   '录像中途没存上，只有前面的部分': 'Saving the recording failed partway. Only the earlier part is available.',
   '取录像失败（已取 {done}/{total} 块）：{error}': 'Could not load the recording ({done}/{total} chunks loaded): {error}',
@@ -872,29 +883,27 @@ export default {
   '{n} 处': { one: '1 match', other: '{n} matches' },
   '{n} 处，只列出前 {max} 处': '{n} matches, showing the first {max}',
   录像中: 'Recording',
-  '这个终端的输出正在录像（不录输入），管理员能在审计页回放': "This terminal's output is being recorded (input is not). Admins can replay it on the Audit page.",
+  '正在录制终端输出（不录按键），管理员可在审计页回放': 'Recording terminal output (not keystrokes); admins can replay it on the Audit page',
   录像已停止: 'Recording stopped',
-  '录像超过上限，后面的不再录，终端照常能用': 'The recording reached its size limit, so the rest is not recorded. The terminal keeps working.',
-  '录像没存上，后面的不再录，终端照常能用': 'The recording could not be saved, so the rest is not recorded. The terminal keeps working.',
+  '录像已达上限，后续不再录制，终端不受影响': 'Recording hit its size cap and stopped; the terminal is unaffected',
+  '录像写入失败，后续不再录制，终端不受影响': 'Recording write failed and stopped; the terminal is unaffected',
 
   // VPC 网络（设置页、说明页）
   'VPC 网络': 'VPC networks',
-  '网关经 Cloudflare Tunnel 连内网机器用的网络（Workers VPC 绑定）。保存后网关会部署一个新版本，几秒后生效，已经开着的终端不受影响。这里只管 VPC 网络，Worker 的别的绑定不动。':
-    "Networks the gateway uses to reach private machines through Cloudflare Tunnel (Workers VPC bindings). Saving deploys a new version of the gateway that takes effect in a few seconds; open terminals are not affected. Only VPC network bindings are managed here; the Worker's other bindings stay as they are.",
-  '这个功能要让网关拿着能修改 Worker 的 Cloudflare API Token，只在开了 Cloudflare Access 时能用。':
-    'This feature gives the gateway a Cloudflare API token that can modify the Worker, so it is only available behind Cloudflare Access.',
+  '经 Cloudflare Tunnel 连内网用的 Workers VPC 绑定。保存会发布新版本，几秒后生效，已打开的终端和缓存连接可能断开；其他绑定原样保留。':
+    'Workers VPC bindings for private networks over Cloudflare Tunnel. Saving deploys a new version taking effect in seconds and may disconnect open terminals and cached sessions; other bindings stay unchanged.',
+  '此功能需要网关持有可改 Worker 的 API Token，仅在开启 Cloudflare Access 后可用。':
+    'Requires giving the gateway an API token that can modify this Worker; only available behind Cloudflare Access.',
   '没开 Cloudflare Access，只能查看': 'Cloudflare Access is not set up, so this is read-only',
   只有管理员能改: 'Only admins can make changes',
   '只有经 Cloudflare Access 登录的人能改（服务令牌不行）': 'Only people signed in through Cloudflare Access can make changes (service tokens cannot)',
   '没配 Cloudflare API Token，只能查看': 'No Cloudflare API token is configured, so this is read-only',
   '读不到 Cloudflare 上的绑定，暂时不能改': 'The bindings could not be read from Cloudflare, so changes are unavailable for now',
   现在不能改: 'Changes are unavailable right now',
-  '在网关前面套上 Cloudflare Access，从 Access 登录进来才能在这里改。步骤见「说明」页的 Cloudflare Access 一节。':
-    'Put Cloudflare Access in front of the gateway and sign in through Access to make changes here. See the Cloudflare Access section on the Help page.',
-  '网关要一个 Cloudflare API Token：资源选「指定的 Workers」里的这一个 Worker，权限给 Individual Workers → Editor，再加 Account → Connectivity Directory → Bind。':
-    'The gateway needs a Cloudflare API token: for resources, choose specific Workers and select only this Worker; grant Individual Workers → Editor plus Account → Connectivity Directory → Bind.',
-  '运行 {cmd} 填入 Token，再在 {config} 的 {vars} 里加上账号 ID {account}，重新部署。详见部署文档 {doc}。':
-    'Run {cmd} and paste the token, then add your account ID as {account} under {vars} in {config} and redeploy. See {doc}.',
+  '需先为网关配置 Cloudflare Access 并从 Access 登录，见「说明」页。':
+    'Set up Cloudflare Access for the gateway and sign in through Access first (see Help).',
+  '需配置 API Token（{perm}）为 {token}，并设置 {account}，见 {doc}。':
+    'Configure an API token ({perm}) as {token} and set {account} (see {doc}).',
   整个账号网络: 'Entire account network',
   '虚拟网络 {id}': 'Virtual network {id}',
   '隧道 {id}': 'Tunnel {id}',
@@ -905,7 +914,7 @@ export default {
   待删除: 'To be deleted',
   生效中: 'Taking effect',
   '新版本还在部署，几秒后刷新看看': 'The new version is still deploying. Refresh in a few seconds.',
-  '网关没读到 Cloudflare 上的设置，不知道目标': 'The gateway could not read the settings from Cloudflare, so the target is unknown',
+  '当前只读，未从 Cloudflare 读取目标': 'Read-only; target was not fetched from Cloudflare',
   改目标: 'Change target',
   已标记删除: 'Marked for deletion',
   撤销删除: 'Undo delete',
@@ -913,8 +922,8 @@ export default {
   '{machines} 等 {n} 台机器在用，不能删除': 'Used by {n} machines, including {machines}, so it cannot be deleted',
   新增网络: 'Add network',
   加到列表: 'Add to list',
-  '名字是 VPC，或者 VPC_ 后面跟大写字母、数字、下划线，比如 VPC_HOME；机器表单里「经 VPC」选的就是它。保存后不能改名：机器凭据的密文绑定了网络名。':
-    'The name is VPC, or VPC_ followed by uppercase letters, digits, and underscores, such as VPC_HOME. It is what you pick under "Via VPC" in the machine form. It cannot be renamed after saving, because encrypted machine credentials are bound to the network name.',
+  '填 VPC 或 VPC_ 开头的大写字母、数字、下划线（如 VPC_HOME）。保存后不可改名，因为机器凭据密文绑定了网络名。':
+    'Use VPC or VPC_ followed by uppercase letters, digits, and underscores (e.g. VPC_HOME). Cannot be renamed after saving because credentials are bound to the name.',
   '整个账号网络写 {network}；只连一个虚拟网络写 {vnet}；也可以直接填隧道 ID。':
     'Use {network} for the entire account network or {vnet} for a single virtual network, or enter a tunnel ID.',
   填上名字: 'Enter a name',
@@ -925,8 +934,8 @@ export default {
   填上目标: 'Enter a target',
   '目标格式不对：写 cf1:network、cf1:vnet:<ID> 或隧道 ID': 'Invalid target. Use cf1:network, cf1:vnet:<ID>, or a tunnel ID.',
   '改 {name} 的目标': 'Change target of {name}',
-  '换目标等于换了一个网络：用它的机器之后会连到新目标那边。已登记的主机指纹会拦住连错的机器，指纹对不上就拒绝连接。':
-    'Changing the target switches to a different network: machines using it will connect through the new target. Registered host key fingerprints stop connections to the wrong machine; a mismatched fingerprint is refused.',
+  '修改目标会切换底层网络，使用该网络的机器将连向新目标；已登记的主机指纹仍会拦截错连。':
+    'Changing the target switches the underlying network for machines using it; registered host key fingerprints still block connecting to the wrong host.',
   '改完点「保存」才生效。': 'Changes take effect after you click "Save".',
   上次应用: 'Last applied',
   '版本 {id}': 'version {id}',
@@ -1021,6 +1030,42 @@ export default {
   '{who} 在 {machine} 打开终端': '{who} opened a terminal on {machine}',
   '{who} 在 {machine} 的终端会话 {dur}': '{who} had a terminal session on {machine}, {dur}',
   '{who} 在 {machine} 的终端会话': '{who} had a terminal session on {machine}',
+  '{who} 在 {machine} 的任务': '{who} ran a task on {machine}',
+  '{who} 在 {machine} 的任务「{purpose}」': '{who} ran a task on {machine}: "{purpose}"',
+  任务: 'Task',
+  步骤: 'Steps',
+  还没有步骤: 'No steps yet',
+  '{n} 步': { one: '1 step', other: '{n} steps' },
+  自述目的: 'Stated purpose',
+  '输出取不到：{msg}': 'Could not load output: {msg}',
+  正在取输出: 'Loading output',
+  '输出按原样显示，没有打码。': 'Output is shown as is, without redaction.',
+  复制输出: 'Copy output',
+  // 任务回放
+  任务回放: 'Task replay',
+  '输出按原样显示、不打码；每步完成时整块出现，先 stdout 后 stderr。':
+    'Output is shown verbatim without redaction; each step appears in full when finished, stdout then stderr.',
+  在回放的输出里搜索: 'Search the replayed output',
+  '内容太长，只复制了前面一部分': 'Copied only the first part; the content is too long',
+  '还没取完，只复制了已取的部分': 'Copied only the part loaded so far',
+  '内容太长，只搜了前面一部分': 'Searched only the first part; the content is too long',
+  '还没取完，只搜了已取的部分': 'Searched only the part loaded so far',
+  '已取 {done}/{total} 步': 'Loaded {done}/{total} steps',
+  '取输出失败（已取 {done}/{total} 步）：{error}': 'Could not load output ({done}/{total} steps loaded): {error}',
+  '任务还在进行，只有已经做完的步骤。': 'The task is still running; only finished steps are included.',
+  '{n} 步没有留存输出，回放里只有命令和结果。': {
+    one: '1 step has no saved output; the replay shows only its command and result.',
+    other: '{n} steps have no saved output; the replay shows only their commands and results.',
+  },
+  '任务结束：{summary}': 'Task ended: {summary}',
+  // 文件操作的结果
+  新建: 'Created',
+  覆盖: 'Overwritten',
+  上传完成: 'Upload finished',
+  '从第 {n} 字节续传': 'Resumed at byte {n}',
+  开始: 'Started',
+  '空闲超过 {n} 分钟，自动结束': { one: 'Ended automatically after 1 minute idle', other: 'Ended automatically after {n} minutes idle' },
+  '超过 {n} 小时，自动结束': { one: 'Ended automatically after 1 hour', other: 'Ended automatically after {n} hours' },
   '{who} 执行命令': '{who} ran a command',
   '{who} 测试连接': '{who} tested a connection',
   '{who} 登记主机指纹': '{who} registered a host fingerprint',
@@ -1032,9 +1077,12 @@ export default {
   '{who} 修改令牌': '{who} updated a token',
   '{who} 吊销令牌': '{who} revoked a token',
   '{who} 删除指纹': '{who} deleted a fingerprint',
+  '{who} 登记主机 CA': '{who} registered a host CA',
+  '{who} 删除主机 CA': '{who} deleted a host CA',
   '{who} 修改设置': '{who} changed settings',
   '{who} 导出审计': '{who} exported audit logs',
   '{who} 清理审计': '{who} pruned audit logs',
+  '{who} 下载审计归档': '{who} downloaded an audit archive',
   '{who} 清理输出': '{who} pruned saved output',
   '{who} 删除全部输出': '{who} deleted all saved output',
   '{who} 清理录像': '{who} pruned recordings',
@@ -1055,4 +1103,43 @@ export default {
   备注: 'Note',
   错误: 'Error',
   复制错误: 'Copy error',
+  架构: 'Architecture',
+  刷新系统信息: 'Refresh system info',
+  '读取于 {time}': 'Read at {time}',
+  '未知': 'Unknown',
+  '未读到（无 /etc/os-release）': 'Not available (no /etc/os-release)',
+  '未读取（测试连接时获取）': 'Not read yet (fetched on test)',
+  还没读取: 'Not read yet',
+  '命令名单不允许执行 uname -m': 'The command lists do not allow uname -m',
+  没读到: 'Not available',
+  '登记主机 CA': 'Register host CA',
+  '主机 CA': 'Host CAs',
+  '主机出示有效证书且主机名匹配时，无需单独登记指纹；已登记指纹的主机仍只认指纹。删除 CA 会断开凭它连上的缓存连接。':
+    'Hosts presenting a valid matching certificate connect without a registered fingerprint; registered fingerprints still take precedence. Deleting a CA closes cached connections that relied on it.',
+  '还没有登记主机 CA': 'No host CAs registered yet',
+  负责的主机: 'Hosts covered',
+  复制公钥: 'Copy public key',
+  '删除主机 CA': 'Delete host CA',
+  '没登记指纹、靠这把 CA 的证书连接的机器会连不上，凭它连上的缓存连接会断开。':
+    'Machines without a registered fingerprint that rely on this CA will no longer connect, and cached connections made through it will be closed.',
+  '已删除主机 CA {name}': 'Deleted host CA {name}',
+  '已删除主机 CA {name}，但这些机器的连接没能断开：{machines}':
+    'Deleted host CA {name}, but sessions on these machines could not be closed: {machines}',
+  '例如 prod-host-ca': 'e.g. prod-host-ca',
+  '名称和 CA 公钥都要填': 'Both the name and the CA public key are required',
+  '已登记主机 CA {name}': 'Registered host CA {name}',
+  'CA 公钥': 'CA public key',
+  '填签主机证书用的 CA 公钥（.pub），也可直接贴 known_hosts 的 @cert-authority 行。':
+    'Public key (.pub) of the CA signing host certificates, or paste an @cert-authority line from known_hosts.',
+  '按机器 host 匹配，逗号分隔，支持 * 和 ?（全部填 *）；贴 @cert-authority 行时可留空。证书内也须包含该 host。':
+    'Matched against each machine\'s host, comma-separated, supports * and ? (* for all); leave blank for @cert-authority lines. The certificate must also list that host.',
+  '{name}（{fingerprint}）': '{name} ({fingerprint})',
+  '主机出示 {ca} 签发的证书时可以连': 'Can connect when the host presents a certificate signed by {ca}',
+  '由主机 CA {ca} 的证书验证通过，未单独登记指纹': 'Verified by host CA {ca} certificate; fingerprint not registered',
+  '密钥库：{key}，签发短期证书': 'Key vault: {key}, signs short-lived certificates',
+  '每次连接用该密钥签一张 5 分钟有效的用户证书（仅限当前用户名）。目标机在 sshd_config 配置 TrustedUserCAKeys 指向此公钥即可，无需 authorized_keys。':
+    'Signs a 5-minute user certificate (scoped to this username) per connection. Point TrustedUserCAKeys in sshd_config to this public key; no authorized_keys entry needed.',
+  直接用这把密钥: 'Use this key directly',
+  签发短期证书: 'Short-lived certificate',
+  '没登记指纹，主机出示 {ca} 签发的证书时可以连': 'Fingerprint not registered; can connect when the host presents a certificate signed by {ca}',
 };

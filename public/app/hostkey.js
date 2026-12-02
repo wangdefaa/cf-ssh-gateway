@@ -4,6 +4,26 @@ import { probeHost, trustHost } from './api.js';
 import { alertSlot, busyAfter, copyButton, h, loadInto, openModal, svgIcon, toast } from './dom.js';
 import { t } from './i18n.js';
 
+/**
+ * 哪把主机 CA 负责这个主机名（和网关一样按 * ? 通配、不分大小写）。只说明「主机出示证书就能连」，
+ * 证书本身要连接时才核对
+ */
+export function hostCaFor(host, cas) {
+  const name = String(host || '').toLowerCase();
+  return (
+    (Array.isArray(cas) ? cas : []).find((ca) =>
+      (ca.hosts || []).some((p) => {
+        const re = String(p)
+          .toLowerCase()
+          .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+          .replace(/\*/g, '.*')
+          .replace(/\?/g, '.');
+        return new RegExp(`^${re}$`).test(name);
+      }),
+    ) || null
+  );
+}
+
 export function sshKeygenCommand(keyType) {
   const t = String(keyType || '').toLowerCase();
   if (t.includes('ed25519')) return 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub';
