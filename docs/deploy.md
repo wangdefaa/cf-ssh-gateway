@@ -31,7 +31,7 @@ openssl rand -base64 32 | tr -d '=+/' | npx wrangler secret put ADMIN_TOKEN
 npm run deploy
 ```
 
-部署前 wrangler 会自动运行 `scripts/vendor.mjs`（把 xterm.js 拷进 `public/vendor/`）和 `scripts/patch-ssh2.mjs`（给 ssh2 打 OpenSSH 证书补丁）。
+部署前 wrangler 会自动运行 `scripts/vendor.mjs`（把 xterm.js 拷进 `public/vendor/`）。
 
 ### R2 存储桶（可选）
 

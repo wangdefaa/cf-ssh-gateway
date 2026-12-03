@@ -38,13 +38,14 @@ CLI 单测默认调 `python3`，验其他版本设 `CFSSH_PYTHON=/usr/bin/python
 | `public/` | 原生 ES 模块前端，无构建步骤。页面在 `app/views/`（每页一文件）；公共模块在 `app/`：`dom.js`（组件与 DOM 构造）、`motion.js`（动效工具）、`ledger.js` / `audit-book.js` / `audit-export.js` / `actor.js` / `aliases.js`（审计展示与导出、身份的显示名）、`exec-output.js`（命令输出查看）、`replay.js` / `run-replay.js` / `run-script.js`（录像与任务回放）、`term-theme.js` / `csi-guard.js`（终端样式与 CSI 限流）、`os-icons.js`（发行版图标） |
 | `migrations/` | D1 迁移，按编号递增，只增不改（最新 `0013_certs.sql`） |
 | `skills/cf-ssh-gateway/` | Agent Skill：`SKILL.md` 和命令行 `scripts/cfssh.py` |
+| `vendor/ssh2/` | 收进仓库维护的 ssh2（基于 1.17.0，加了 OpenSSH 证书和后量子密钥交换），出处和改动见其中的 `README.md` |
 | `test/` | 单测（`unit-*.mjs`）、端到端（`e2e.mjs`、`e2e-ui.mjs`）、`ui-lint.mjs` 和测试 `sshd/` |
 
 ## 实现要点
 
 ### Workers 适配与 CPU 限额
 
-- `ssh2` 锁定在 `1.17.0`。`poly1305.js`（运行时编 Wasm）和原生模块 `cpu-features` 在 `wrangler.jsonc` alias 到 `src/shims/`；Workers 无 `chacha20`，ssh2 自动退回 `aes-gcm` / `aes-ctr`；`agent.js` 顶层的 `__dirname` 由 `define` 注入。
+- `ssh2` 用仓库里的 `vendor/ssh2/`（基于 1.17.0），`package.json` 以 `file:` 引用。`poly1305.js`（运行时编 Wasm）和原生模块 `cpu-features` 在 `wrangler.jsonc` alias 到 `src/shims/`；Workers 无 `chacha20`，ssh2 自动退回 `aes-gcm` / `aes-ctr`；`agent.js` 顶层的 `__dirname` 由 `define` 注入。
 - 免费版 Worker 单请求仅 10ms CPU，DO 有 30 秒。生成密钥、解析口令私钥（`prepareKey`）、保存前试连（`test-draft` / `trust-draft`）以及读取留存输出/录像块，都用 `newUniqueId()` 拉起一次性 `SshSession` 处理不落盘，遇平台偶发错误换实例重试一次。定时归档的序列化、SHA-256、gzip 及 R2 清理放在 `AuditArchiver` DO（`archiver.ts`），纯逻辑拆在 `archive.ts` / `execout.ts` / `recording.ts` 以便单测。
 - 命令输出留存在执行命令的 DO 里用 `ctx.waitUntil` 后台异步压缩加密（`recordExecOutput`），不拖慢 `exec`；读取由一次性 DO 拼好 JSON 字节，Worker 不解析直接转交。
 - 终端录像由 `runShell` 里的 `Recorder` 攒事件，满 60 秒、估压缩后 64 KiB 或压缩前 1 MiB 切块，单飞写入，写不过来时合并积压，单块最多等 30 秒。录像调用全包在独立 try/catch 里，不走会断连的 `guard()`。回放时 DO 解密后原样转交 gzip 给浏览器解压。
@@ -55,7 +56,7 @@ CLI 单测默认调 `python3`，验其他版本设 `CFSSH_PYTHON=/usr/bin/python
 - 跳板在 `session.ts` 逐跳握手，首跳 TCP、后续用上一跳 `forwardOut`。首跳配了 VPC 时，`ssh/socket.ts` 走 VPC 绑定的 `connect()`：它会先成功，隧道侧不可达只表现为零字节断流，据此转为 502「经网络 X 连不上」。
 - 本地测 VPC：复制一份 `wrangler.jsonc` 加 `vpc_networks` 并设 `"remote": true`，用 `wrangler dev -c` 启动（需 `wrangler login`，且 Worker 名对应的 `workers.dev` 地址不能套 Access，换个临时名即可）。
 - 网页改 VPC 绑定（`cfapi.ts` / `vpc.ts` / `vpcroute.ts`）：API 地址和 `fetch` 仅支持代码注入供 `unit-vpc.mjs` 单测，线上写死 `api.cloudflare.com`；修改前凭 `version_metadata` 绑定（`CF_VERSION_METADATA`）核对 `CF_SCRIPT_NAME` 指向自身。本地无 Access，`e2e.mjs` 只测只读和 403；真实修改需上线在自己账号实测新增、连内网、删除、核对审计 `version=`/`from=` 以及部署后的「重新应用」。
-- OpenSSH 证书与 `ssh2` 补丁：`scripts/patch-ssh2.mjs` 按源码锚点给 `ssh2` 打补丁（协商证书算法、用证书公钥验握手、用户证书签名写回内层公钥算法名，并补上 `mlkem768x25519-sha256` 客户端，ML-KEM 来自 `@noble/post-quantum`），`npm install` 后与 `wrangler dev` / `deploy` 前自动幂等运行；升级 ssh2 若锚点失配会直接报错退出。新补丁只能追加，不能修改已有补丁插入的文字，否则已打过补丁的 `node_modules` 会被重复插入。
+- OpenSSH 证书与后量子：原版 ssh2 不认证书，也没有后量子密钥交换，`vendor/ssh2/` 直接改了源码（协商证书算法、用证书公钥验握手、用户证书签名写回内层公钥算法名，并补上 `mlkem768x25519-sha256` 客户端，ML-KEM 来自 `@noble/post-quantum`）。改动处都带 `cfssh-` 注释；和上游的差异、比对方法、待评估的上游修复见 `vendor/ssh2/README.md`。
 - 算法偏好与证书实现：密钥交换和主机公钥偏好分别在 `algorithms.ts`、`hostkey.ts`，取舍见 [security.md](security.md#ssh-算法)。用户证书用 `certifiedKey` 包装临时私钥对象，仅覆写 `type` 和 `getPublicSSH()` 返回证书，通过 `authHandler` 交由 ssh2 签名；证书解析、校验与签发在 `sshcert.ts`，单测用本机 `ssh-keygen` 交叉验证。
 - 提权逻辑拆在纯函数 `privilege.ts`。网页终端每标签独立连接，发送缓冲超 8 MiB 时暂停读远端输出。
 
@@ -88,5 +89,5 @@ CLI 单测默认调 `python3`，验其他版本设 `CFSSH_PYTHON=/usr/bin/python
 - `wrangler dev` 静态资源 ETag 偶发卡旧 304，新加静态文件也会 404，直接重启 dev server。
 - `test/e2e-ui.mjs` 末尾有清理段，新增用例写在 `// ---------- 清理 ----------` 之前。
 - 加了 D1 迁移先跑 `npm run db:migrate:local`。
-- `wrangler dev` / `deploy` 会自动先跑 `scripts/vendor.mjs`（生成不入库的 `public/vendor/`）再跑 `scripts/patch-ssh2.mjs`。
+- `wrangler dev` / `deploy` 会自动先跑 `scripts/vendor.mjs`（生成不入库的 `public/vendor/`）。它和入库的 `vendor/ssh2/` 无关，后者是源码，改了要跑 e2e。
 - 发行版图标在 `public/app/os-icons.js`，取自 Simple Icons（CC0-1.0）单色 path；新增发行版时从同版本取 SVG path 并在 `ALIASES` 映射 `os-release` 的 `ID`。

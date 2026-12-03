@@ -13,8 +13,8 @@
     "not_found_handling": "none",
     "run_worker_first": true
   },
-  // 把 xterm.js 从 node_modules 复制到 public/vendor；给 ssh2 打上认 OpenSSH 证书的补丁（scripts/patch-ssh2.mjs）
-  "build": { "command": "node scripts/vendor.mjs && node scripts/patch-ssh2.mjs" },
+  // 把 xterm.js 从 node_modules 复制到 public/vendor
+  "build": { "command": "node scripts/vendor.mjs" },
   // ssh2 的 agent.js 在模块顶层用到 __dirname
   "define": { "__dirname": "\"/\"" },
   "alias": {

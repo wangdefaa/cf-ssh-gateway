@@ -1,5 +1,5 @@
 // OpenSSH 证书（PROTOCOL.certkeys）：解析、核对主机证书，签发登录用的短期用户证书。
-// ssh2 本身不认证书，握手要靠 scripts/patch-ssh2.mjs 打的补丁；这里只管证书的内容。
+// ssh2 本身不认证书，握手靠 vendor/ssh2 里的改动（cfssh-cert-patch）；这里只管证书的内容。
 //
 // 本文件不能有相对路径的 import：单元测试用 Node 直接加载 .ts（包名的 import 可以）。
 import { Buffer } from 'node:buffer';
@@ -465,7 +465,7 @@ export function signUserCert(req: UserCertRequest, caPrivateKey: string, passphr
 /**
  * 给 ssh2 用的「带证书的私钥」：签名用临时私钥，出示的公钥换成证书。
  * ssh2 认的是它自己解析出来的私钥对象，这里在它上面套一层，只改类型和公钥 blob
- * （出示证书时签名的算法名由补丁改回里面那把公钥的算法名，见 scripts/patch-ssh2.mjs）
+ * （出示证书时签名的算法名改回里面那把公钥的算法名，见 vendor/ssh2/lib/protocol/Protocol.js）
  */
 export function certifiedKey(privateKey: string, cert: Uint8Array): unknown {
   const base = parseOne(Buffer.from(privateKey));

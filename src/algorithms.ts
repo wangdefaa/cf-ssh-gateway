@@ -1,7 +1,7 @@
 // 网关连服务器时提出的 SSH 密钥交换算法（排在前面的优先，服务器从里面挑第一个它也支持的）。
 // 2026 年 12 月 NSA 的建议（PP-26-4956）不再认可 256 位椭圆曲线和 EdDSA，取舍见 docs/security.md「SSH 算法」。
 
-/** 后量子混合密钥交换（ML-KEM-768 + X25519），OpenSSH 9.9 起支持。实现在 scripts/patch-ssh2.mjs */
+/** 后量子混合密钥交换（ML-KEM-768 + X25519），OpenSSH 9.9 起支持。实现在 vendor/ssh2/lib/protocol/kex.js */
 export const PQ_KEX = 'mlkem768x25519-sha256';
 
 /**
@@ -23,7 +23,7 @@ export const KEX_ALGORITHMS = [
 
 /**
  * 握手进行中已经协商出的密钥交换算法。主机公钥校验时握手还没完成，ssh2 没有公开的接口，
- * 读的是 ssh2 1.17.0 的内部字段（版本由 scripts/patch-ssh2.mjs 锁定，e2e 核对结果）
+ * 读的是 ssh2 的内部字段（vendor/ssh2，改它的握手结构时 e2e 会核对结果）
  */
 export function negotiatedKex(client: unknown): string | undefined {
   const kex = (client as { _protocol?: { _kex?: { negotiated?: { kex?: unknown } } } } | null)?._protocol?._kex?.negotiated?.kex;

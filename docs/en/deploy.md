@@ -31,7 +31,7 @@ openssl rand -base64 32 | tr -d '=+/' | npx wrangler secret put ADMIN_TOKEN
 npm run deploy
 ```
 
-Before deploying, Wrangler runs `scripts/vendor.mjs` (copies xterm.js into `public/vendor/`) and `scripts/patch-ssh2.mjs` (patches ssh2 for OpenSSH certificate support).
+Before deploying, Wrangler runs `scripts/vendor.mjs` (copies xterm.js into `public/vendor/`).
 
 ### R2 bucket (optional)
 

@@ -1,0 +1,17 @@
+{
+  "name": "ssh2",
+  "version": "1.17.0-cfssh.1",
+  "private": true,
+  "description": "ssh2 1.17.0 收进本仓库维护的副本：加了 OpenSSH 证书和后量子密钥交换，见 README.md",
+  "main": "./lib/index.js",
+  "license": "MIT",
+  "dependencies": {
+    "@noble/post-quantum": "0.7.1",
+    "asn1": "^0.2.6",
+    "bcrypt-pbkdf": "^1.0.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mscdex/ssh2.git"
+  }
+}
