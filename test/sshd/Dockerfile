@@ -12,5 +12,7 @@ RUN chown -R tester:tester /home/tester/.ssh && chmod 700 /home/tester/.ssh \
 # 提权测试：nopw 用免密 sudo；su 切到 admin2 用 admin2 的密码。追加在后面，前面的层（含主机密钥）保持缓存
 RUN useradd -m -s /bin/bash nopw && echo 'nopw:nopwpass321' | chpasswd \
  && echo 'nopw ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/nopw && chmod 440 /etc/sudoers.d/nopw
+# OpenSSH 10 默认按来源惩罚（authfail 等）：e2e 故意登录失败的用例攒够后，sshd 会在握手前直接丢掉后面的连接
+RUN echo 'PerSourcePenalties no' >> /etc/ssh/sshd_config.d/test.conf
 EXPOSE 22
 CMD ["/usr/sbin/sshd", "-D", "-e"]
