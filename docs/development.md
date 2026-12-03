@@ -56,7 +56,7 @@ CLI 单测默认调 `python3`，验其他版本设 `CFSSH_PYTHON=/usr/bin/python
 - 跳板在 `session.ts` 逐跳握手，首跳 TCP、后续用上一跳 `forwardOut`。首跳配了 VPC 时，`ssh/socket.ts` 走 VPC 绑定的 `connect()`：它会先成功，隧道侧不可达只表现为零字节断流，据此转为 502「经网络 X 连不上」。
 - 本地测 VPC：复制一份 `wrangler.jsonc` 加 `vpc_networks` 并设 `"remote": true`，用 `wrangler dev -c` 启动（需 `wrangler login`，且 Worker 名对应的 `workers.dev` 地址不能套 Access，换个临时名即可）。
 - 网页改 VPC 绑定（`cfapi.ts` / `vpc.ts` / `vpcroute.ts`）：API 地址和 `fetch` 仅支持代码注入供 `unit-vpc.mjs` 单测，线上写死 `api.cloudflare.com`；修改前凭 `version_metadata` 绑定（`CF_VERSION_METADATA`）核对 `CF_SCRIPT_NAME` 指向自身。本地无 Access，`e2e.mjs` 只测只读和 403；真实修改需上线在自己账号实测新增、连内网、删除、核对审计 `version=`/`from=` 以及部署后的「重新应用」。
-- OpenSSH 证书与后量子：原版 ssh2 不认证书，也没有后量子密钥交换，`vendor/ssh2/` 直接改了源码（协商证书算法、用证书公钥验握手、用户证书签名写回内层公钥算法名，并补上 `mlkem768x25519-sha256` 客户端，ML-KEM 来自 `@noble/post-quantum`）。改动处都带 `cfssh-` 注释；和上游的差异、比对方法、待评估的上游修复见 `vendor/ssh2/README.md`。
+- OpenSSH 证书与后量子：原版 ssh2 不认证书，也没有后量子密钥交换，`vendor/ssh2/` 直接改了源码（协商证书算法、用证书公钥验握手、用户证书签名写回内层公钥算法名，并补上 `mlkem768x25519-sha256` 客户端，ML-KEM 来自 `@noble/post-quantum`）。改动处都带 `cfssh-` 注释，回归用例在 `test/unit-ssh2.mjs`；和上游的差异、比对方法、上游修复的评估见 `vendor/ssh2/README.md`。
 - 算法偏好与证书实现：密钥交换和主机公钥偏好分别在 `algorithms.ts`、`hostkey.ts`，取舍见 [security.md](security.md#ssh-算法)。用户证书用 `certifiedKey` 包装临时私钥对象，仅覆写 `type` 和 `getPublicSSH()` 返回证书，通过 `authHandler` 交由 ssh2 签名；证书解析、校验与签发在 `sshcert.ts`，单测用本机 `ssh-keygen` 交叉验证。
 - 提权逻辑拆在纯函数 `privilege.ts`。网页终端每标签独立连接，发送缓冲超 8 MiB 时暂停读远端输出。
 

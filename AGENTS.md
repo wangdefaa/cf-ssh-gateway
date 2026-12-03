@@ -62,5 +62,5 @@ npm run test:e2e:ui
 - 免费版 Worker 每个请求只有 10ms CPU。费 CPU 的活（生成密钥、bcrypt、SSH）放进 Durable Object，参考 `SshSession.prepareKey`，本地测不出来，要上线看 `wrangler tail` 的 `cpuTime`。
 - `test/e2e-ui.mjs` 的新测试写在 `// ---------- 清理 ----------` 之前。
 - 加了迁移先跑 `npm run db:migrate:local`；迁移文件只增不改。
-- `vendor/ssh2/` 是收进仓库维护的 ssh2，要改就直接改源码：改动处加 `cfssh-` 注释，同步它的 `README.md`，跑 e2e。
+- `vendor/ssh2/` 是收进仓库维护的 ssh2，要改就直接改源码：改动处加 `cfssh-` 注释，在 `test/unit-ssh2.mjs` 补用例，同步它的 `README.md`，跑 e2e。
 - `.dev.vars`、`test/fixtures/` 里是本地密钥，不要读出来打印，也不要提交。

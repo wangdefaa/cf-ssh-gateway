@@ -509,12 +509,17 @@ class Client extends EventEmitter {
         GLOBAL_REQUEST: (p, name, wantReply, data) => {
           switch (name) {
             case 'hostkeys-00@openssh.com':
-              // Automatically verify keys before passing to end user
-              hostKeysProve(this, data, (err, keys) => {
-                if (err)
-                  return;
-                this.emit('hostkeys', keys);
-              });
+              // cfssh-hostkeys-patch: only ask the server to prove its keys
+              // when someone listens for them. Some servers drop the
+              // connection on hostkeys-prove (mscdex/ssh2#1524)
+              if (this.listenerCount('hostkeys') > 0) {
+                // Automatically verify keys before passing to end user
+                hostKeysProve(this, data, (err, keys) => {
+                  if (err)
+                    return;
+                  this.emit('hostkeys', keys);
+                });
+              }
               if (wantReply)
                 proto.requestSuccess();
               break;
@@ -577,7 +582,10 @@ class Client extends EventEmitter {
           // The remote party should not be sending us data if there is no
           // window space available ...
           // TODO: raise error on data with not enough window?
-          if (channel.incoming.window === 0)
+          // cfssh-upstream mscdex/ssh2#1518: drop data beyond the remaining
+          // window (as OpenSSH does) instead of letting it go negative
+          if (channel.incoming.window === 0
+              || data.length > channel.incoming.window)
             return;
 
           channel.incoming.window -= data.length;
@@ -601,7 +609,10 @@ class Client extends EventEmitter {
           // The remote party should not be sending us data if there is no
           // window space available ...
           // TODO: raise error on data with not enough window?
-          if (channel.incoming.window === 0)
+          // cfssh-upstream mscdex/ssh2#1518: drop data beyond the remaining
+          // window (as OpenSSH does) instead of letting it go negative
+          if (channel.incoming.window === 0
+              || data.length > channel.incoming.window)
             return;
 
           channel.incoming.window -= data.length;

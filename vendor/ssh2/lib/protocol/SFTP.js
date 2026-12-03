@@ -188,11 +188,15 @@ class SFTP extends EventEmitter {
   // This handles incoming data to parse
   push(data) {
     if (data === null) {
+      // cfssh-sftp-patch: mark the incoming side ended before failing pending
+      // requests, so requests made from their callbacks fail too (see
+      // sendOrBuffer). Covers mscdex/ssh2#1490 and requests made later on.
+      const wasReadable = this.readable;
+      this.readable = false;
       cleanupRequests(this);
-      if (!this.readable)
+      if (!wasReadable)
         return;
       // No more incoming data from the remote side
-      this.readable = false;
       this.emit('end');
       return;
     }
@@ -2638,6 +2642,18 @@ function readAttrs(biOpt) {
 }
 
 function sendOrBuffer(sftp, payload) {
+  // cfssh-sftp-patch: once the incoming side has ended no reply can arrive, so
+  // fail the request instead of leaving its callback pending forever
+  if (!sftp.server && !sftp.readable && payload[4] !== REQUEST.INIT) {
+    const reqid = payload.readUInt32BE(5);
+    const req = sftp._requests[reqid];
+    if (req) {
+      delete sftp._requests[reqid];
+      if (typeof req.cb === 'function')
+        process.nextTick(req.cb, new Error('No response from server'));
+    }
+    return true;
+  }
   const ret = tryWritePayload(sftp, payload);
   if (ret !== undefined) {
     sftp._buffer.push(ret);

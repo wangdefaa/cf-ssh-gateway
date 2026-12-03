@@ -803,6 +803,11 @@ module.exports = {
       );
     }
 
+    // cfssh-upstream mscdex/ssh2#1517: a zero packet size makes channel writes
+    // loop forever
+    if (packetSize === 0)
+      return doFatalError(self, 'Inbound: Invalid channel packet size');
+
     self._debug && self._debug(`Inbound: CHANNEL_OPEN (s:${sender}, ${type})`);
 
     const handler = self._handlers.CHANNEL_OPEN;
@@ -843,6 +848,11 @@ module.exports = {
         'Inbound: Malformed CHANNEL_OPEN_CONFIRMATION packet'
       );
     }
+
+    // cfssh-upstream mscdex/ssh2#1517: a zero packet size makes channel writes
+    // loop forever
+    if (packetSize === 0)
+      return doFatalError(self, 'Inbound: Invalid channel packet size');
 
     self._debug && self._debug(
       `Inbound: CHANNEL_OPEN_CONFIRMATION (r:${recipient}, s:${sender})`

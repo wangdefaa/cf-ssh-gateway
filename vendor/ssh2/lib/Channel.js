@@ -89,6 +89,9 @@ class Channel extends DuplexStream {
       highWaterMark: MAX_WINDOW,
       allowHalfOpen: (!opts || (opts && opts.allowHalfOpen !== false)),
       emitClose: false,
+      // cfssh-upstream mscdex/ssh2#1532: with autoDestroy, ending stdin plus the
+      // server's EOF closed the channel before a late exit-status arrived
+      autoDestroy: false,
     };
     super(streamOpts);
     this.allowHalfOpen = streamOpts.allowHalfOpen;

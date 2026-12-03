@@ -55,11 +55,14 @@ function onCHANNEL_CLOSE(self, recipient, channel, err, dead) {
     channel.stderr.push(null);
   }
 
-  if (channel.constructor !== SFTP
-      && (channel.outgoing.state === 'open'
-          || channel.outgoing.state === 'eof')
+  // cfssh-upstream mscdex/ssh2#1528: answer the peer's close for SFTP channels too
+  if ((channel.outgoing.state === 'open'
+       || channel.outgoing.state === 'eof')
       && !dead) {
-    channel.close();
+    if (channel.constructor === SFTP)
+      channel.destroy();
+    else
+      channel.close();
   }
   if (channel.outgoing.state === 'closing')
     channel.outgoing.state = 'closed';
