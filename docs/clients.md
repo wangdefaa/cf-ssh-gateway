@@ -69,7 +69,20 @@ claude mcp add --transport http cf-ssh https://cf-ssh-gateway.<你的子域>.wor
   --header "Authorization: Bearer <令牌>"
 ```
 
-claude.ai 网页版自定义连接器强制 OAuth，暂不支持。套了 Access 时多加两个服务令牌头，见 [access.md](access.md#cli-与-mcp)。
+套了 Access 时多加两个服务令牌头，见 [access.md](access.md#cli-与-mcp)。
+
+### claude.ai 自定义连接器
+
+claude.ai 要用 `Request headers` 接入（现在是 beta，部分账号没有；网关不支持 OAuth，没有这一栏就暂时接不了）：
+
+1. 设置 → Customize → Connectors → 添加自定义连接器，地址填 `https://<网关域名>/mcp`。初次检测不带请求头，提示连不上或找不到登录方式就点 Continue anyway 手动配置。
+2. Authentication 选 No sign-in。
+3. Request headers 加 `authorization`，值为 `Bearer <令牌>`。签发弹窗里有现成的整串，**一次粘进去**：先手敲 `Bearer ` 再粘令牌，空格会被吞掉，网关返 401，claude.ai 只提示连不上。
+4. 套了 Access 的，再加 `cf-access-client-id` 和 `cf-access-client-secret` 两个请求头，填入服务令牌。
+
+请求从 Anthropic 服务器（`160.79.104.0/21`）发出，不经本机。连不上时看 `wrangler tail`：网关返 401 会记一行 `auth failed`（只记请求头格式和前缀，不含令牌原文，见 [security.md](security.md#身份与鉴权)）；一条请求都没有多半是被 Access 拦住了。
+
+连接器图标无法显示网关 logo：claude.ai 不读 MCP 图标，只按域名最后两段查 favicon，挂在 `workers.dev` 上的网关只会显示通用图标。
 
 ## HTTP 接口
 

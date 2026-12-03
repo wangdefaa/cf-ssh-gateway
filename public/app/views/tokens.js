@@ -180,6 +180,8 @@ export function renderTokens(container, ctx) {
     const origin = location.origin;
     const cliCmd = `cfssh init --url ${origin} --token-stdin`;
     const mcpCmd = `claude mcp add --transport http cf-ssh ${origin}/mcp --header "Authorization: Bearer ${res.token}"`;
+    // claude.ai 的请求头输入框会吞掉手敲的结尾空格，给一整串直接粘
+    const authHeader = `Bearer ${res.token}`;
 
     const closeBtn = h(
       'button',
@@ -228,6 +230,26 @@ export function renderTokens(container, ctx) {
             { class: 'code-copy-box' },
             h('code', { class: 'mono' }, mcpCmd),
             copyButton(mcpCmd, t('复制命令'), t('已复制')),
+          ),
+        ),
+        h(
+          'div',
+          { class: 'callout' },
+          h(
+            'div',
+            { class: 'callout-label label-with-tip' },
+            t('Authorization 请求头（claude.ai）'),
+            infoTip(
+              t(
+                'claude.ai 自定义连接器选 No sign-in，在 Request headers 添加 authorization 并整串粘贴（先敲 Bearer 再粘令牌，空格会被吞掉）。套了 Access 再加 cf-access-client-id 和 cf-access-client-secret。',
+              ),
+            ),
+          ),
+          h(
+            'div',
+            { class: 'code-copy-box' },
+            h('code', { class: 'mono break-all' }, authHeader),
+            copyButton(authHeader, t('复制'), t('已复制')),
           ),
         ),
       ),

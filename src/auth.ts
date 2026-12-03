@@ -98,6 +98,31 @@ export async function checkAccess(req: Request, env: Env): Promise<string | Resp
   return claims ? accessIdentity(claims) : '';
 }
 
+/**
+ * 鉴权失败时记一行日志，排查客户端（如 claude.ai 连接器的请求头）填错了什么。
+ * 只记格式：有没有 Bearer、长度、逗号个数（多个同名头会被拼成一个）、是不是网页签发令牌的格式。
+ * 前缀只记网页签发令牌的前 8 个字符，和库里 api_tokens.prefix、网页上显示的一样
+ */
+function logAuthFailure(req: Request, reason: string, header: string): void {
+  const value = header.trim();
+  const bearer = /^Bearer\s+(.*)$/i.exec(value);
+  const token = bearer ? bearer[1] : value;
+  console.log(
+    JSON.stringify({
+      msg: 'auth failed',
+      reason,
+      path: new URL(req.url).pathname,
+      ua: req.headers.get('User-Agent') || '',
+      scheme: bearer ? 'Bearer' : !value ? 'none' : token.startsWith('cfs_') ? 'bare-token' : 'other',
+      headerLength: header.length,
+      commas: header.split(',').length - 1,
+      tokenLength: token.length,
+      issuedFormat: ISSUED_TOKEN_RE.test(token),
+      tokenPrefix: token.startsWith('cfs_') ? token.slice(0, 8) : '',
+    }),
+  );
+}
+
 /** 校验 Bearer token（和可选的 Access JWT）。成功返回 Actor，失败返回错误响应。 */
 export async function authenticate(req: Request, env: Env, ctx?: ExecutionContext): Promise<Actor | Response> {
   const claims = await checkAccessClaims(req, env);
@@ -115,6 +140,7 @@ export async function authenticate(req: Request, env: Env, ctx?: ExecutionContex
         return json(401, `Access 身份 ${claims.email} 不在管理员名单里`, { 'WWW-Authenticate': 'Bearer' });
       }
     }
+    logAuthFailure(req, 'missing-bearer', header);
     return json(401, '缺少 Bearer token', { 'WWW-Authenticate': 'Bearer' });
   }
   const token = m[1];
@@ -136,6 +162,7 @@ export async function authenticate(req: Request, env: Env, ctx?: ExecutionContex
     if (row) {
       // 过期用服务端时间判断，和「token 无效」分开报，调用方好提示人去换新令牌
       if (row.expires_at !== null && row.expires_at <= Date.now()) {
+        logAuthFailure(req, 'expired', header);
         return json(401, 'token 已过期', { 'WWW-Authenticate': 'Bearer' });
       }
       actor = {
@@ -155,7 +182,10 @@ export async function authenticate(req: Request, env: Env, ctx?: ExecutionContex
       else await touch;
     }
   }
-  if (!actor) return json(401, 'token 无效', { 'WWW-Authenticate': 'Bearer' });
+  if (!actor) {
+    logAuthFailure(req, 'no-match', header);
+    return json(401, 'token 无效', { 'WWW-Authenticate': 'Bearer' });
+  }
   if (identity) actor.name = `${actor.name}(${identity})`;
   if (isAccessUser(claims)) actor.access = true;
   return actor;

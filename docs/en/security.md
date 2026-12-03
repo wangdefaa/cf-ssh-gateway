@@ -20,6 +20,8 @@ If you configure `CF_API_TOKEN` for [configuring network bindings in the admin p
 
 D1-issued tokens use the `cfs_` + 43-character format. Only the SHA-256 hash is stored, the plaintext is returned once at creation, and revocation is immediate. The admin UI keeps the admin token in `sessionStorage` (cleared when the tab closes); `localStorage` stores only theme, sidebar, and language preferences.
 
+When Bearer authentication fails with 401, the Worker writes one `auth failed` line to Workers logs to help debug misconfigured client headers. It records only the path, User-Agent, failure reason, header shape (whether `Bearer` is present, header length, comma count, and whether the value matches the issued-token format), and the first 8 characters of an issued token (the same prefix shown in the admin UI), never the token itself.
+
 ### Token expiry and use limits
 
 D1-issued tokens can have an expiry (up to 3,650 days) and a use cap (1–1,000,000). The admin token, static `API_TOKENS`, and SSO admins are exempt.

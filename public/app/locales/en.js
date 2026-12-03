@@ -563,6 +563,9 @@ export default {
   复制令牌: 'Copy token',
   已复制令牌: 'Token copied',
   '命令行（令牌从标准输入传入）': 'CLI (reads token from stdin)',
+  'Authorization 请求头（claude.ai）': 'Authorization header (claude.ai)',
+  'claude.ai 自定义连接器选 No sign-in，在 Request headers 添加 authorization 并整串粘贴（先敲 Bearer 再粘令牌，空格会被吞掉）。套了 Access 再加 cf-access-client-id 和 cf-access-client-secret。':
+    'In claude.ai custom connectors, choose No sign-in, add authorization under Request headers, and paste this whole string at once (typing Bearer first drops the space). Behind Access, also add cf-access-client-id and cf-access-client-secret.',
   '例如 laptop、claude-mcp': 'e.g. laptop, claude-mcp',
   可访问的机器: 'Accessible machines',
   筛选机器: 'Filter machines',

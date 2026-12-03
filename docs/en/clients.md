@@ -69,7 +69,20 @@ claude mcp add --transport http cf-ssh https://cf-ssh-gateway.<your-subdomain>.w
   --header "Authorization: Bearer <token>"
 ```
 
-Custom connectors on claude.ai require OAuth and are not supported yet. Behind Access, add the two service token headers from [access.md](access.md#cli-and-mcp).
+Behind Access, add the two service token headers from [access.md](access.md#cli-and-mcp).
+
+### claude.ai custom connectors
+
+claude.ai connects via `Request headers` (currently in beta and unavailable on some accounts; without it you cannot connect yet, as the gateway does not support OAuth):
+
+1. Settings → Customize → Connectors → add a custom connector with `https://<gateway-domain>/mcp`. The initial check sends no headers and reports a connection or sign-in error; click Continue anyway to configure it manually.
+2. Under Authentication, choose No sign-in.
+3. Under Request headers, add `authorization` with the value `Bearer <token>`. The token dialog shows the full string; **paste it in one go**. Typing `Bearer ` first and then pasting the token drops the space, causing a 401 while claude.ai only says it cannot connect.
+4. Behind Access, add `cf-access-client-id` and `cf-access-client-secret` with your service token.
+
+Requests come from Anthropic's servers (`160.79.104.0/21`), not your machine. If it fails, check `wrangler tail`: a 401 logs one `auth failed` line (recording only header shape and prefix, never the token; see [security.md](security.md#identity-and-authentication)), while no requests at all usually means Access blocked them.
+
+The connector icon cannot show the gateway's logo: claude.ai ignores MCP icons and fetches a favicon from the last two hostname labels, so gateways on `workers.dev` get a generic icon.
 
 ## HTTP API
 

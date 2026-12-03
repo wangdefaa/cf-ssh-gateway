@@ -123,6 +123,7 @@ function bodiesZh(origin) {
       ),
       h('h3', null, 'MCP'),
       code(`claude mcp add --transport http cf-ssh ${origin}/mcp --header "Authorization: Bearer <令牌>"`),
+      p('claude.ai 网页版：添加自定义连接器，Authentication 选 No sign-in，Request headers 加 ', c('authorization'), '，把签发弹窗里的整串 ', c('Bearer <令牌>'), ' 一次粘进去（分开输入，空格会被吞掉）；套了 Access 再加 ', c('cf-access-client-id'), ' 和 ', c('cf-access-client-secret'), '。', c('Request headers'), ' 仍在 beta，部分账号可能没有。'),
     ],
     audit: [
       ul(
@@ -251,6 +252,7 @@ function bodiesEn(origin) {
       ),
       h('h3', null, 'MCP'),
       code(`claude mcp add --transport http cf-ssh ${origin}/mcp --header "Authorization: Bearer <token>"`),
+      p('claude.ai on the web: add a custom connector, choose No sign-in under Authentication, add ', c('authorization'), ' under Request headers, and paste the full ', c('Bearer <token>'), ' string from the token dialog in one go (typing it in parts drops the space). Behind Access, also add ', c('cf-access-client-id'), ' and ', c('cf-access-client-secret'), '. Request headers are in beta and missing on some accounts.'),
     ],
     audit: [
       ul(
