@@ -22,6 +22,7 @@ import {
   getKey,
   getOverviewData,
   getTokenRow,
+  deleteRevokedToken,
   insertKey,
   insertToken,
   keyToPublic,
@@ -568,7 +569,7 @@ export async function adminRoute(
   }
 
   // ---------- 留存的命令输出 ----------
-  // 只有管理身份能看（上面已经挡掉了令牌）。先写一条 exec.output.view 再取，写不进去就拒绝
+  // 只有管理身份能看（上面已经挡掉了令牌）。查看不记审计（主人定的，以前每看一次记一条 exec.output.view）
   if (key === 'GET /v1/admin/audit/exec-output') {
     const id = intParam(url.searchParams.get('id'), 'id', 1, Number.MAX_SAFE_INTEGER);
     const row = await getExecAuditRow(env, id);
@@ -576,30 +577,22 @@ export async function adminRoute(
     if (!hasStoredOutput(row.exec_output)) throw new HttpError(404, '这条记录没有保存输出');
     if (!env.ARCHIVE) throw new HttpError(404, '未配置 R2 存储桶，无法查看命令输出');
     if (row.ts < (await execOutputExpiredBefore(env))) throw new HttpError(404, '输出已经过了保留期限，被清理掉了');
-    const target = { id: row.id, ts: row.ts, connection: row.connection };
-    const r = await audited(
-      env,
-      ctx,
-      actor,
-      { action: 'exec.output.view', connection: row.connection, detail: `#${row.id} ${row.detail ?? ''}`.trimEnd() },
-      () => readExecOutputInDo(env, target),
-      (r) => (r.ok ? 'ok' : r.status === 404 ? 'missing' : failOutcome(r)),
-    );
+    const r = await readExecOutputInDo(env, { id: row.id, ts: row.ts, connection: row.connection });
     if (!r.ok) return failResponse(r);
     return new Response(r.body, {
       headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
     });
   }
 
-  // 任务里一步留存的输出：打开任务详情时直接显示每一步的输出，不记审计（每打开一次任务记一条太多，主人定的）。
-  // 只认挂在任务下面的命令；单独执行的命令还是走上面的 exec-output，每看一次记一条。只有管理身份能看（上面已经挡掉了令牌）
+  // 任务里一步留存的输出：打开任务详情时直接显示每一步的输出，同样不记审计。
+  // 只认挂在任务下面的命令；单独执行的命令走上面的 exec-output。只有管理身份能看（上面已经挡掉了令牌）
   if (key === 'GET /v1/admin/audit/run-output') {
     const sp = url.searchParams;
     const run = intParam(sp.get('run'), 'run', 1, Number.MAX_SAFE_INTEGER);
     const id = intParam(sp.get('id'), 'id', 1, Number.MAX_SAFE_INTEGER);
     const row = await getExecAuditRow(env, id);
     if (!row || row.action !== 'exec' || !row.connection || row.parent_id !== run) throw new HttpError(404, `没有这条命令记录: ${id}`);
-    // 上一级得是任务：终端会话里的命令也挂在父记录下面，不能借这个接口绕过 exec.output.view
+    // 上一级得是任务：终端会话里的命令也挂在父记录下面，不归这个接口
     const parent = await env.DB.prepare("SELECT 1 FROM audit WHERE id = ? AND action = 'run' AND parent_id IS NULL").bind(run).first();
     if (!parent) throw new HttpError(404, `没有这个任务: ${run}`);
     if (!hasStoredOutput(row.exec_output)) throw new HttpError(404, '这条记录没有保存输出');
@@ -967,6 +960,21 @@ export async function adminRoute(
     const r = await revokeToken(env, tokenId);
     log({ action: 'token.revoke', detail: r ? `${r.name} ${r.prefix}…` : tokenId, outcome: r ? 'ok' : 'missing' });
     if (!r) throw new HttpError(404, `token 不存在或已吊销: ${tokenId}`);
+    return Response.json({ ok: true });
+  }
+
+  // 删掉已吊销的令牌，从列表里去掉。没吊销的要先吊销；审计记录不动
+  const purgeTokenId =
+    req.method === 'POST' ? pathId(url.pathname, /^\/v1\/admin\/tokens\/([^/]+)\/purge$/, isTokenId, 'token id 非法') : null;
+  if (purgeTokenId) {
+    const r = await deleteRevokedToken(env, purgeTokenId);
+    if (!r) {
+      const now = await getTokenRow(env, purgeTokenId);
+      if (now) throw new HttpError(409, `token 还没吊销，先吊销再删除: ${now.name}`);
+      log({ action: 'token.delete', detail: purgeTokenId, outcome: 'missing' });
+      throw new HttpError(404, `token 不存在: ${purgeTokenId}`);
+    }
+    log({ action: 'token.delete', detail: `${r.name} ${r.prefix}…`, outcome: 'ok' });
     return Response.json({ ok: true });
   }
 

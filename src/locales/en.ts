@@ -105,6 +105,7 @@ const en: Record<string, string> = {
   'token 不存在: {0}': 'Token not found: {0}',
   'token 已吊销，不能修改: {0}': 'Token is revoked and cannot be modified: {0}',
   'token 不存在或已吊销: {0}': 'Token not found or already revoked: {0}',
+  'token 还没吊销，先吊销再删除: {0}': 'Token is not revoked yet; revoke it before deleting: {0}',
   '保存前测试 {0}（经 {1}）': 'Test before saving {0} (via {1})',
   '保存前测试 {0}（经网络 {1}）': 'Test before saving {0} (via network {1})',
   '保存前测试 {0}': 'Test before saving {0}',

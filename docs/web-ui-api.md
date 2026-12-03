@@ -197,6 +197,7 @@
 - `POST /v1/admin/tokens`：`{"name", "connections"?, "commandWhitelist"?, "commandBlacklist"?, "expiresAt"?, "maxUses"?}`。`name` 1–64 字符无空白/控制字符/括号/斜杠；`expiresAt` 须在未来且 ≤3650 天；`maxUses` 为 1–1000000 整数；两者传 `null` 或省略为不限。返 201 含一次性明文 `token`（`cfs_` + 43 字符）及 `useCount: 0`。未吊销重名返 409（含已过期未吊销的）。
 - `PATCH /v1/admin/tokens/:id`：更新 `connections` / `commandWhitelist` / `commandBlacklist` / `expiresAt` / `maxUses` 任意非空子集（不可改 `name`，传 `useCount` 返 400，清空名单传 `[]`），下次请求生效。不存在 404，已吊销 409，改动记 `token.update`。
 - `DELETE /v1/admin/tokens/:id`：立即吊销，返 `{"ok": true}`。
+- `POST /v1/admin/tokens/:id/purge`：删除已吊销的令牌，从列表去掉，返 `{"ok": true}`，记 `token.delete`；审计记录不动。未吊销返 409，不存在返 404。
 
 范围、有效期和次数只约束 `source: "d1"` 令牌。计次覆盖所有先写审计 `started` 的机器操作：`exec`、`jobs`、`trust-host`、`upload/prepare`、`download`、`fs/mkdirp`，以及 MCP 的 `ssh_exec`、`ssh_job_start`、`ssh_read_file`、`ssh_write_file`、`ssh_trust_host`；列机器、`whoami`、`fs/stat`、`fs/walk`、分块 `PUT /v1/upload`、`session/close`、`runs`、`jobs/poll`、`jobs/stop` 不计次。原子扣次、次数用完后的 403、上传分块校验和范围防探测规则见 [security.md](security.md#令牌有效期和次数)。
 
@@ -249,13 +250,13 @@
 
 按时间正序取终端会话命令（`action: "shell.cmd"`）或任务全部步骤。超 `limit` 时把上一页末条 `id` 传入 `after` 翻页。
 
-常见 `action`：`exec`、`shell`、`run`、`read-file`、`write-file`、`upload.prepare`、`upload`、`download`、`mkdirp`、`walk`、`test`、`probe`、`trust-host`、`session.close`、`conn.create|update|delete`、`key.create|delete|install`、`token.create|update|revoke`、`known-hosts.delete`、`host-ca.add|delete`、`settings.update`、`vpc.update`、`audit.export`、`audit.prune`（`actor: "system"`）、`audit.archive.download`、`exec.output.view`、`exec.output.prune`（`system`）、`exec.output.purge`、`recording.view`、`recording.prune`（`system`）。
+常见 `action`：`exec`、`shell`、`run`、`read-file`、`write-file`、`upload.prepare`、`upload`、`download`、`mkdirp`、`walk`、`test`、`probe`、`trust-host`、`session.close`、`conn.create|update|delete`、`key.create|delete|install`、`token.create|update|revoke|delete`、`known-hosts.delete`、`host-ca.add|delete`、`settings.update`、`vpc.update`、`audit.export`、`audit.prune`（`actor: "system"`）、`audit.archive.download`、`exec.output.view`（旧版本留下的）、`exec.output.prune`（`system`）、`exec.output.purge`、`recording.view`、`recording.prune`（`system`）。
 
 ### 留存的命令输出
 
 #### `GET /v1/admin/audit/exec-output?id=42`
 
-取单条 `exec` 留存的输出（仅管理身份，响应带 `Cache-Control: no-store`）。先写 `exec.output.view`（写不进返 503），再由 DO 从 R2 解密解压返回：
+取单条 `exec` 留存的输出（仅管理身份，响应带 `Cache-Control: no-store`）。不写审计，由 DO 从 R2 解密解压返回：
 
 ```json
 {
@@ -266,7 +267,7 @@
 }
 ```
 
-`text` 为开头（未省略时即全部），`tail` 为结尾，`bytes` 为原 UTF-8 字节数，`omitted` 为省略字节数；`truncated` 指保存超 256 KiB，`captureTruncated` 指执行时超 2 MiB。`id` 非法返 400；记录不存在、无输出、已过期、未配 `ARCHIVE` 或对象缺失返 404（仅对象缺失记 `exec.output.view` 为 `missing`）；解密失败返 500。
+`text` 为开头（未省略时即全部），`tail` 为结尾，`bytes` 为原 UTF-8 字节数，`omitted` 为省略字节数；`truncated` 指保存超 256 KiB，`captureTruncated` 指执行时超 2 MiB。`id` 非法返 400；记录不存在、无输出、已过期、未配 `ARCHIVE` 或对象缺失返 404；解密失败返 500。
 
 #### `GET /v1/admin/audit/run-output?run=77&id=78`
 

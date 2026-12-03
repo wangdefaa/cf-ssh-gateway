@@ -1,7 +1,7 @@
 // API Token 管理页：查看、签发（仅展示一次明文）、修改范围（能访问的机器、命令黑白名单）、有效期和次数上限、吊销
 
 import { actorLabel } from '../actor.js';
-import { createToken, listConnections, listTokens, revokeToken, updateToken } from '../api.js';
+import { createToken, deleteToken, listConnections, listTokens, revokeToken, updateToken } from '../api.js';
 import {
   alertSlot,
   appendCommonBlacklist,
@@ -756,6 +756,20 @@ export function renderTokens(container, ctx) {
     });
   }
 
+  async function handleDelete(tok) {
+    await confirmModal({
+      title: t('删除令牌 {name}', { name: tok.name }),
+      message: t('从列表里去掉这条已吊销的令牌，审计记录不受影响。删除后无法恢复。'),
+      confirmText: t('确认删除'),
+      danger: true,
+      onConfirm: async () => {
+        await deleteToken(tok.id);
+        toast(t('已删除令牌 {name}', { name: tok.name }), 'success');
+        await loadTokens();
+      },
+    });
+  }
+
   function renderTable() {
     clear(listWrap);
     if (tokens.length === 0) {
@@ -817,7 +831,7 @@ export function renderTokens(container, ctx) {
                     svgIcon('lock', 16),
                   );
                 } else if (isRevoked) {
-                  actionNode = null;
+                  actionNode = iconButton('trash', t('删除'), () => handleDelete(tok), { tone: 'danger' });
                 } else {
                   actionNode = [
                     iconButton('edit', t('编辑'), () => openTokenModal(tok)),

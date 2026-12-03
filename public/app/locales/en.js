@@ -166,6 +166,7 @@ export default {
   签发令牌: 'Issue token',
   修改令牌: 'Update token',
   吊销令牌: 'Revoke token',
+  删除令牌: 'Delete token',
   断开连接: 'Close session',
   '配置变更，已断开': 'Disconnected due to config change',
   心跳超时: 'Heartbeat timeout',
@@ -592,6 +593,10 @@ export default {
   '立即生效，用它的命令行和 MCP 会被拒绝。': 'Takes effect immediately. CLI and MCP requests using it will be rejected.',
   确认吊销: 'Revoke',
   '已吊销 {name}': 'Revoked {name}',
+  '删除令牌 {name}': 'Delete token {name}',
+  '从列表里去掉这条已吊销的令牌，审计记录不受影响。删除后无法恢复。':
+    'Removes this revoked token from the list. Audit records are kept. This cannot be undone.',
+  '已删除令牌 {name}': 'Deleted token {name}',
   还没有令牌: 'No tokens yet',
   范围: 'Scope',
   来源: 'Source',
@@ -757,8 +762,8 @@ export default {
   保存命令的输出: 'Save command output',
   '启用后加密保存命令面板、cfssh 和 MCP 执行的 stdout / stderr，在审计页查看（不含终端和文件传输）。':
     'Encrypts and saves stdout/stderr from the command panel, cfssh, and MCP for viewing on the Audit page (excludes terminals and file transfers).',
-  '仅管理员可见，每次查看记审计；单条上限压缩后 {size}，超限仅留头尾。':
-    'Admin-only, audited on view; up to {size} compressed per command (head and tail kept if larger).',
+  '仅管理员可见；单条上限压缩后 {size}，超限仅留头尾。':
+    'Admin-only; up to {size} compressed per command (head and tail kept if larger).',
   '输出不打码，可能带着密码和密钥。': 'Output is not redacted and may contain passwords and keys.',
   '留存和录像都已停用，不再保存新的。存过的照样按期限清理：每天北京时间 03:00 删除超过 {n} 天的。': {
     one: 'Output retention and recording are both off, so nothing new is saved. What was already saved is still cleaned up: anything older than 1 day is deleted daily at 03:00 UTC+8 (19:00 UTC).',
@@ -1079,6 +1084,7 @@ export default {
   '{who} 签发令牌': '{who} issued a token',
   '{who} 修改令牌': '{who} updated a token',
   '{who} 吊销令牌': '{who} revoked a token',
+  '{who} 删除令牌': '{who} deleted a token',
   '{who} 删除指纹': '{who} deleted a fingerprint',
   '{who} 登记主机 CA': '{who} registered a host CA',
   '{who} 删除主机 CA': '{who} deleted a host CA',
@@ -1096,8 +1102,8 @@ export default {
   '失败 {n}': '{n} failed',
   '被拒绝 {n}': '{n} denied',
   '进行中 {n}': '{n} in progress',
-  '留存了这次的输出。每次查看都记进审计。': 'The output was saved. Every view is logged in the audit log.',
-  '只存了开头和结尾。每次查看都记进审计。': 'Only the beginning and the end were saved. Every view is logged in the audit log.',
+  '留存了这次的输出。': 'The output was saved.',
+  '只存了开头和结尾。': 'Only the beginning and the end were saved.',
   还在录: 'Still recording',
   时长: 'Duration',
   输出: 'Output',

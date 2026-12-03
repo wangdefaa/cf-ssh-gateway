@@ -197,6 +197,7 @@ Server → Client (binary frames are UTF-8 terminal output; text JSON below):
 - `POST /v1/admin/tokens`: `{"name", "connections"?, "commandWhitelist"?, "commandBlacklist"?, "expiresAt"?, "maxUses"?}`. `name`: 1–64 chars, no whitespace/control chars/parentheses/slashes. `expiresAt`: future ms timestamp ≤3,650 days; `maxUses`: 1–1,000,000 (`null`/omitted = unlimited). Returns 201 with one-time plaintext `token` (`cfs_` + 43 chars) and `useCount: 0`. Unrevoked duplicate names return 409 (including expired unrevoked tokens).
 - `PATCH /v1/admin/tokens/:id`: updates any non-empty subset of `connections`, `commandWhitelist`, `commandBlacklist`, `expiresAt`, `maxUses` (cannot rename or pass `useCount`, clear lists with `[]`). Takes effect on next request; 404 missing, 409 revoked, logged as `token.update`.
 - `DELETE /v1/admin/tokens/:id`: revokes immediately → `{"ok": true}`.
+- `POST /v1/admin/tokens/:id/purge`: deletes a revoked token from the list → `{"ok": true}`, logged as `token.delete`; audit records are kept. 409 if not revoked, 404 if missing.
 
 Scope, expiry, and use caps apply only to `source: "d1"` tokens. Counted operations are all machine actions that log `started`: `exec`, `jobs`, `trust-host`, `upload/prepare`, `download`, `fs/mkdirp`, and MCP `ssh_exec`, `ssh_job_start`, `ssh_read_file`, `ssh_write_file`, `ssh_trust_host`. Listing machines, `whoami`, `fs/stat`, `fs/walk`, `PUT /v1/upload`, `session/close`, `runs`, `jobs/poll`, and `jobs/stop` do not count. Atomic consumption, 403 behavior when exhausted, chunk ownership checks, and anti-probing rules are in [security.md](security.md#token-expiry-and-use-limits).
 
@@ -249,13 +250,13 @@ Extra row fields:
 
 Returns ascending terminal child commands (`action: "shell.cmd"`) or all steps of a task. Pass the last row's `id` in `after` to paginate.
 
-Common `action` values: `exec`, `shell`, `run`, `read-file`, `write-file`, `upload.prepare`, `upload`, `download`, `mkdirp`, `walk`, `test`, `probe`, `trust-host`, `session.close`, `conn.create|update|delete`, `key.create|delete|install`, `token.create|update|revoke`, `known-hosts.delete`, `host-ca.add|delete`, `settings.update`, `vpc.update`, `audit.export`, `audit.prune` (`actor: "system"`), `audit.archive.download`, `exec.output.view`, `exec.output.prune` (`system`), `exec.output.purge`, `recording.view`, `recording.prune` (`system`).
+Common `action` values: `exec`, `shell`, `run`, `read-file`, `write-file`, `upload.prepare`, `upload`, `download`, `mkdirp`, `walk`, `test`, `probe`, `trust-host`, `session.close`, `conn.create|update|delete`, `key.create|delete|install`, `token.create|update|revoke|delete`, `known-hosts.delete`, `host-ca.add|delete`, `settings.update`, `vpc.update`, `audit.export`, `audit.prune` (`actor: "system"`), `audit.archive.download`, `exec.output.view` (older versions only), `exec.output.prune` (`system`), `exec.output.purge`, `recording.view`, `recording.prune` (`system`).
 
 ### Saved command output
 
 #### `GET /v1/admin/audit/exec-output?id=42`
 
-Fetches saved output for a standalone `exec` row (admin-only, `Cache-Control: no-store`). Writes `exec.output.view` first (503 fail-closed), then decrypts and decompresses in a DO:
+Fetches saved output for a standalone `exec` row (admin-only, `Cache-Control: no-store`). Not audited; decrypts and decompresses in a DO:
 
 ```json
 {
@@ -266,7 +267,7 @@ Fetches saved output for a standalone `exec` row (admin-only, `Cache-Control: no
 }
 ```
 
-`text` holds the start (or full output when `omitted` is 0), `tail` the end, `bytes` original UTF-8 length, `omitted` skipped bytes; `truncated` flags the 256 KiB storage cap, `captureTruncated` flags the 2 MiB exec cap. Invalid `id` returns 400; missing/non-exec/unsaved/expired/no-bucket/missing-object returns 404 (only missing object logs `exec.output.view` as `missing`); decryption errors return 500.
+`text` holds the start (or full output when `omitted` is 0), `tail` the end, `bytes` original UTF-8 length, `omitted` skipped bytes; `truncated` flags the 256 KiB storage cap, `captureTruncated` flags the 2 MiB exec cap. Invalid `id` returns 400; missing/non-exec/unsaved/expired/no-bucket/missing-object returns 404; decryption errors return 500.
 
 #### `GET /v1/admin/audit/run-output?run=77&id=78`
 

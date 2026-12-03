@@ -1180,6 +1180,32 @@ await t('修改上限立即生效；修改写审计；已吊销的不能改', as
   const gone = await api('PATCH', `/v1/admin/tokens/${tok.id}`, { json: { maxUses: 5 } });
   assert.equal(gone.status, 409);
 });
+await t('删除令牌：没吊销的 409，吊销后才能删，删了列表里就没了，记一条 token.delete；令牌调不了；再删 404', async () => {
+  const tok = await issueLimited('lim-del');
+  const purge = (id, opts) => api('POST', `/v1/admin/tokens/${id}/purge`, opts);
+  const live = await purge(tok.id);
+  assert.equal(live.status, 409, JSON.stringify(live.data));
+  assert.match(live.data.error, /先吊销再删除/);
+  assert.ok(await limitRow(tok), '没吊销的还在');
+  assert.equal((await api('DELETE', `/v1/admin/tokens/${tok.id}`)).status, 200);
+  assert.equal((await purge(tok.id, { token: client.token })).status, 403);
+  assert.ok((await limitRow(tok)).revokedAt, '令牌来删被拒，记录还在');
+  assert.equal((await purge('bad id!')).status, 400);
+  const r = await purge(tok.id);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.deepEqual(r.data, { ok: true });
+  assert.equal(await limitRow(tok), undefined, '列表里没了');
+  assert.equal((await execAs(tok.token, 'true')).status, 401, '删掉的令牌照样用不了');
+  const again = await purge(tok.id);
+  assert.equal(again.status, 404);
+  await new Promise((res) => setTimeout(res, 300));
+  const logs = (await api('GET', `/v1/admin/audit?limit=5&action=token.delete&q=${encodeURIComponent(tok.prefix)}`)).data;
+  assert.equal(logs[0]?.detail, `${tok.name} ${tok.prefix}…`, JSON.stringify(logs.slice(0, 2)));
+  assert.equal(logs[0].outcome, 'ok');
+  assert.equal(logs[0].actor, 'admin');
+  const revoked = (await api('GET', `/v1/admin/audit?limit=5&action=token.revoke&q=${encodeURIComponent(tok.prefix)}`)).data;
+  assert.equal(revoked.length, 1, '吊销记录还在');
+});
 await t('管理 token 和静态 token 不受影响：whoami 不带次数字段，列表里静态 token 是 null', async () => {
   for (const token of [admin.token, client.token]) {
     const me = await api('GET', '/v1/whoami', { token });

@@ -1235,6 +1235,11 @@ export async function revokeToken(env: Env, id: string): Promise<TokenRow | null
     .first<TokenRow>();
 }
 
+/** 删掉已吊销的令牌；没吊销或不存在返回 null */
+export async function deleteRevokedToken(env: Env, id: string): Promise<TokenRow | null> {
+  return env.DB.prepare('DELETE FROM api_tokens WHERE id = ? AND revoked_at IS NOT NULL RETURNING *').bind(id).first<TokenRow>();
+}
+
 /** 鉴权时要的列：id、名字、范围三列、有效期和次数 */
 export type ActiveTokenRow = {
   id: string;

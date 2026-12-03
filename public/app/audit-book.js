@@ -49,9 +49,9 @@ function isTokenActor(actor, env) {
   return Boolean(base) && env.tokenNames.has(base);
 }
 
-/** 身份：令牌前面灰字标「令牌」；经 Access 的身份缩成名字后面的小标签 */
-function actorNode(actor, env, nameClass = 'm') {
-  const label = actorLabel(actor, { nameClass });
+/** 身份：令牌前面灰字标「令牌」；经 Access 的身份缩成名字后面的小标签（via: false 时不带，标题行用） */
+function actorNode(actor, env, { nameClass = 'm', via = true } = {}) {
+  const label = actorLabel(actor, { nameClass, via });
   if (!isTokenActor(actor, env)) return label;
   return richText(t('令牌 {name}'), { name: label }).map((p) =>
     typeof p === 'string' ? h('span', { class: 'aud-kind' }, p) : p,
@@ -102,6 +102,7 @@ function alone() {
     'token.create': t('{who} 签发令牌'),
     'token.update': t('{who} 修改令牌'),
     'token.revoke': t('{who} 吊销令牌'),
+    'token.delete': t('{who} 删除令牌'),
     'known-hosts.delete': t('{who} 删除指纹'),
     'host-ca.add': t('{who} 登记主机 CA'),
     'host-ca.delete': t('{who} 删除主机 CA'),
@@ -122,7 +123,7 @@ const failedShell = (row) => /^error/.test(String(row.outcome || ''));
 function title(row, env) {
   const [label] = actionMeta()[row.action] || [row.action];
   const slots = {
-    who: actorNode(row.actor, env),
+    who: actorNode(row.actor, env, { via: false }),
     machine: row.connection ? machineNode(row.connection, env) : null,
     action: label,
   };
@@ -394,14 +395,14 @@ function runNote(row) {
   return m[1] === 'idle' ? t('空闲超过 {n} 分钟，自动结束', { n: 15 }) : t('超过 {n} 小时，自动结束', { n: 4 });
 }
 
-/** exec 留存的输出：只说状态，内容点了才取（每看一次网关记一条审计，展开一行时不能自动去取） */
+/** exec 留存的输出：只说状态，内容点「查看输出」才取 */
 function outputNote(row) {
   const mark = row.exec_output;
   if (row.action !== 'exec' || !mark) return null;
   return (
     {
-      saved: t('留存了这次的输出。每次查看都记进审计。'),
-      truncated: t('只存了开头和结尾。每次查看都记进审计。'),
+      saved: t('留存了这次的输出。'),
+      truncated: t('只存了开头和结尾。'),
       empty: t('没有输出'),
       expired: t('输出已过保留期限，清理掉了'),
       failed: t('输出没存上'),
@@ -433,7 +434,7 @@ function renderDetail(row, env, hooks = {}, { modal = false } = {}) {
       ? [row.connection, h('span', { class: 'aud-gone' }, t('（已删除）'))]
       : h('a', { href: `#/machines/${encodeURIComponent(row.connection)}` }, row.connection)
     : null;
-  const who = actorNode(row.actor, env, '');
+  const who = actorNode(row.actor, env, { nameClass: '' });
   const meta = [
     [t('时间'), formatTime(row.ts)],
     (shell || run) && row.outcome !== 'started' ? [t('时长'), formatDuration(row.duration_ms)] : null,

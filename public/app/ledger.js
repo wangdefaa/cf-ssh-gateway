@@ -45,6 +45,7 @@ export const actionMeta = byLang(() => ({
   'token.create': [t('签发令牌'), 'token'],
   'token.update': [t('修改令牌'), 'token'],
   'token.revoke': [t('吊销令牌'), 'token'],
+  'token.delete': [t('删除令牌'), 'trash'],
   'known-hosts.delete': [t('删除指纹'), 'trash'],
   'host-ca.add': [t('登记主机 CA'), 'shield'],
   'host-ca.delete': [t('删除主机 CA'), 'trash'],
@@ -53,6 +54,7 @@ export const actionMeta = byLang(() => ({
   'audit.export': [t('导出审计'), 'download'],
   'audit.prune': [t('清理审计'), 'trash'],
   'audit.archive.download': [t('下载归档'), 'download'],
+  // 旧版本每看一次输出记一条，现在不记了；留着给以前的记录用
   'exec.output.view': [t('查看输出'), 'eye'],
   'exec.output.prune': [t('清理输出'), 'trash'],
   'exec.output.purge': [t('删除全部输出'), 'trash'],

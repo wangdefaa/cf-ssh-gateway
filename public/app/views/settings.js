@@ -1618,7 +1618,7 @@ export function renderSettings(container, ctx) {
                 h(
                   'p',
                   null,
-                  t('仅管理员可见，每次查看记审计；单条上限压缩后 {size}，超限仅留头尾。', {
+                  t('仅管理员可见；单条上限压缩后 {size}，超限仅留头尾。', {
                     // 256.0 KiB 写成 256 KiB
                     size: formatBytes(settings.execOutputMaxBytes).replace('.0 ', ' '),
                   }),

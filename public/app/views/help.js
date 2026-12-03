@@ -104,7 +104,7 @@ function bodiesZh(origin) {
     ],
     tokens: [
       ul(
-        '管理 token 仅用于登录面板，不要写进 AI 客户端；日常给每个客户端单独签发 API 令牌，随时可吊销。',
+        '管理 token 仅用于登录面板，不要写进 AI 客户端；日常给每个客户端单独签发 API 令牌，随时可吊销，吊销后可从列表删除。',
         '令牌可限定机器范围、命令黑白名单、有效期和次数上限，不能登面板也不能开终端。',
         '命令（含后台命令）、文件操作和登记指纹各计一次，被拒或失败不退回；列机器、任务开关不计次。到期或用完可在编辑里延长或调高上限。',
       ),
@@ -131,7 +131,7 @@ function bodiesZh(origin) {
         '点一行在原地展开详情，支持方向键上下切换；顶部可按关键字、机器、身份、动作、时间和结果组合筛选，支持导出 CSV / JSON Lines（最多 10 万行，导出记审计）。',
         ['多步操作可用任务（', c('cfssh run start'), ' / ', c('ssh_run_start'), '）折成一行，点开按步查看输出并支持「回放」；长耗时命令可用后台命令（', c('cfssh job start'), ' / ', c('ssh_job_start'), '），审计里仍是普通命令。'],
         ['默认保留 90 天，每天北京时间 03:00 清理。配了 R2 桶（', c('ARCHIVE'), '）后可在', link('#/settings', '设置'), '页开审计归档（默认开）、命令输出留存（单条上限 256 KiB）和网页终端录像（单段上限 8 MiB，支持倍速、跳空闲、按命令刻度跳转和搜索）。'],
-        '命令输出和终端录像均按原样加密保存、不打码，仅管理员可看，每次查看单条输出或打开录像都记审计，共用保留期限（默认 30 天），可在设置页一键清空。',
+        '命令输出和终端录像均按原样加密保存、不打码，仅管理员可看，每次打开录像记审计（查看输出不记），共用保留期限（默认 30 天），可在设置页一键清空。',
       ),
     ],
     access: [
@@ -233,7 +233,7 @@ function bodiesEn(origin) {
     ],
     tokens: [
       ul(
-        'Keep the admin token for the web UI only; issue separate API tokens per AI client so each can be scoped and revoked independently.',
+        'Keep the admin token for the web UI only; issue separate API tokens per AI client so each can be scoped and revoked independently, then deleted from the list once revoked.',
         'Tokens can limit machines, command lists, expiry, and use counts; they cannot sign in to the UI or open terminals.',
         'Commands (including background jobs), file ops, and host trust count once each (never refunded on denial/failure); listing machines and task start/end do not count. Edit a token anytime to extend expiry or raise the cap.',
       ),
@@ -260,7 +260,7 @@ function bodiesEn(origin) {
         'Click a row to expand details inline (use arrow keys to navigate); filter by keyword, machine, identity, action, time, or result, and export CSV or JSON Lines locally (up to 100,000 rows, audited).',
         ['Group multi-step work into a task (', c('cfssh run start'), ' / ', c('ssh_run_start'), ') to collapse steps into one row with step-by-step output and replay; run long jobs in the background (', c('cfssh job start'), ' / ', c('ssh_job_start'), ').'],
         ['Logs default to 90 days and prune daily at 19:00 UTC. With an R2 bucket (', c('ARCHIVE'), '), toggle audit archiving (on by default), command output retention (256 KiB cap), and web terminal recordings (8 MiB cap, with speed, skip-idle, command ticks, and search) in ', link('#/settings', 'Settings'), '.'],
-        'Saved output and recordings are encrypted verbatim with no redaction, admin-only, audited on view, share one retention period (30 days default), and can be purged anytime in Settings.',
+        'Saved output and recordings are encrypted verbatim with no redaction, admin-only (opening a recording is audited; viewing output is not), share one retention period (30 days default), and can be purged anytime in Settings.',
       ),
     ],
     access: [

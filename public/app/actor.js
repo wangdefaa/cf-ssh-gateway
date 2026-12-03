@@ -1,6 +1,7 @@
 // 审计身份的显示。网关把经 Cloudflare Access 进来的身份接在名字后面：
 // 「mac(fb7c….access)」「mac(fb7c….access)/mcp」「admin(alice@example.com)」。
 // 页面上只显示名字（经 MCP 的带 /mcp），Access 身份缩成名字后面的浅色小标签，悬停看完整的。数据原样不动。
+// 审计列表的标题行不带小标签（via: false），展开详情时才显示。
 // 设置页配了用户名映射的 Access 身份（邮箱、服务令牌的 ID）显示成起的名字，见 aliases.js。
 import { aliasOf } from './aliases.js';
 import { h } from './dom.js';
@@ -22,16 +23,16 @@ export function shortAccess(id) {
 }
 
 /**
- * 名字加 Access 小标签。nameClass：名字的样式（各页面的等宽字体类名不同）。
+ * 名字加 Access 小标签。nameClass：名字的样式（各页面的等宽字体类名不同）；via: false 时只画名字，不带小标签。
  * 映射过的身份显示成起的名字，底下一条虚线，悬停看原来的身份
  */
-export function actorLabel(actor, { nameClass = '' } = {}) {
+export function actorLabel(actor, { nameClass = '', via = true } = {}) {
   const { name, access } = parseActor(actor);
   const alias = access ? null : aliasOf(name);
   const nameEl = alias
     ? h('span', { class: nameClass ? `${nameClass} actor-alias` : 'actor-alias', tabindex: '0', dataset: { tip: name } }, alias)
     : h('span', { class: nameClass || null }, name || '-');
-  if (!access) return nameEl;
+  if (!access || !via) return nameEl;
   return h(
     'span',
     { class: 'actor' },

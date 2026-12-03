@@ -288,6 +288,13 @@ export function revokeToken(id) {
   });
 }
 
+/** 删掉已吊销的令牌（没吊销的网关返回 409） */
+export function deleteToken(id) {
+  return apiFetch(`/v1/admin/tokens/${encodeURIComponent(id)}/purge`, {
+    method: 'POST',
+  });
+}
+
 // 审计日志
 export function listAudit({ limit = 100, connection, parent, after, lang: reqLang } = {}) {
   const qs = new URLSearchParams();
@@ -358,7 +365,7 @@ export function finishAuditExport({ id, rows, status }) {
 }
 
 /**
- * 取一条 exec 记录留存的输出（设置页开了「命令输出留存」才有）。只有管理身份能取，每取一次网关记一条审计。
+ * 取一条 exec 记录留存的输出（设置页开了「命令输出留存」才有）。只有管理身份能取，不记审计。
  * 返回 { exitCode, signal, timedOut, abnormal, captureTruncated, truncated, stdout, stderr }，
  * 两路输出各是 { text, tail, bytes, omitted }：超过保存上限时 text 是开头、tail 是结尾，中间省略 omitted 字节
  */
