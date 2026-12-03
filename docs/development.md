@@ -34,7 +34,7 @@ CLI 单测默认调 `python3`，验其他版本设 `CFSSH_PYTHON=/usr/bin/python
 
 | 路径 | 内容 |
 |---|---|
-| `src/` | Worker 与 DO：入口/定时任务（`index.ts`）、鉴权/Access（`auth.ts`、`access.ts`）、管理/设置/身份别名/总览（`admin.ts`、`settings.ts`、`aliases.ts`、`overview.ts`）、`SshSession`（`session.ts`、`shell.ts`、`sftp.ts`、`jobbuf.ts`）、MCP（`mcp.ts`）、策略/提权/加密/证书/系统信息（`policy.ts`、`scope.ts`、`privilege.ts`、`crypto.ts`、`sshcert.ts`、`sysinfo.ts`）、审计/脱敏/归档/留存/录像/任务（`redact.ts`、`termaudit.ts`、`archive.ts`、`archiver.ts`、`execout.ts`、`execstore.ts`、`recording.ts`、`recstore.ts`、`run.ts`）、VPC 绑定与 Cloudflare API（`network.ts`、`cfapi.ts`、`vpc.ts`、`vpcroute.ts`） |
+| `src/` | Worker 与 DO：入口/定时任务（`index.ts`）、鉴权/Access（`auth.ts`、`access.ts`）、管理/设置/身份别名/总览（`admin.ts`、`settings.ts`、`aliases.ts`、`overview.ts`）、`SshSession`（`session.ts`、`shell.ts`、`sftp.ts`、`jobbuf.ts`）、MCP（`mcp.ts`）、策略/提权/加密/算法/证书/系统信息（`policy.ts`、`scope.ts`、`privilege.ts`、`crypto.ts`、`algorithms.ts`、`sshcert.ts`、`sysinfo.ts`）、审计/脱敏/归档/留存/录像/任务（`redact.ts`、`termaudit.ts`、`archive.ts`、`archiver.ts`、`execout.ts`、`execstore.ts`、`recording.ts`、`recstore.ts`、`run.ts`）、VPC 绑定与 Cloudflare API（`network.ts`、`cfapi.ts`、`vpc.ts`、`vpcroute.ts`） |
 | `public/` | 原生 ES 模块前端，无构建步骤。页面在 `app/views/`（每页一文件）；公共模块在 `app/`：`dom.js`（组件与 DOM 构造）、`motion.js`（动效工具）、`ledger.js` / `audit-book.js` / `audit-export.js` / `actor.js` / `aliases.js`（审计展示与导出、身份的显示名）、`exec-output.js`（命令输出查看）、`replay.js` / `run-replay.js` / `run-script.js`（录像与任务回放）、`term-theme.js` / `csi-guard.js`（终端样式与 CSI 限流）、`os-icons.js`（发行版图标） |
 | `migrations/` | D1 迁移，按编号递增，只增不改（最新 `0013_certs.sql`） |
 | `skills/cf-ssh-gateway/` | Agent Skill：`SKILL.md` 和命令行 `scripts/cfssh.py` |
@@ -55,7 +55,8 @@ CLI 单测默认调 `python3`，验其他版本设 `CFSSH_PYTHON=/usr/bin/python
 - 跳板在 `session.ts` 逐跳握手，首跳 TCP、后续用上一跳 `forwardOut`。首跳配了 VPC 时，`ssh/socket.ts` 走 VPC 绑定的 `connect()`：它会先成功，隧道侧不可达只表现为零字节断流，据此转为 502「经网络 X 连不上」。
 - 本地测 VPC：复制一份 `wrangler.jsonc` 加 `vpc_networks` 并设 `"remote": true`，用 `wrangler dev -c` 启动（需 `wrangler login`，且 Worker 名对应的 `workers.dev` 地址不能套 Access，换个临时名即可）。
 - 网页改 VPC 绑定（`cfapi.ts` / `vpc.ts` / `vpcroute.ts`）：API 地址和 `fetch` 仅支持代码注入供 `unit-vpc.mjs` 单测，线上写死 `api.cloudflare.com`；修改前凭 `version_metadata` 绑定（`CF_VERSION_METADATA`）核对 `CF_SCRIPT_NAME` 指向自身。本地无 Access，`e2e.mjs` 只测只读和 403；真实修改需上线在自己账号实测新增、连内网、删除、核对审计 `version=`/`from=` 以及部署后的「重新应用」。
-- OpenSSH 证书：`scripts/patch-ssh2.mjs` 按源码锚点给 `ssh2` 打补丁（协商证书算法、用证书公钥验握手、用户证书签名写回 `ssh-ed25519`），`npm install` 后与 `wrangler dev` / `deploy` 前自动幂等运行；升级 ssh2 若锚点失配会直接报错退出。用户证书用 `certifiedKey` 包装临时私钥对象，仅覆写 `type` 和 `getPublicSSH()` 返回证书，通过 `authHandler` 交由 ssh2 签名。证书解析/校验/签发在 `sshcert.ts`，单测用本机 `ssh-keygen` 交叉验证。
+- OpenSSH 证书与 `ssh2` 补丁：`scripts/patch-ssh2.mjs` 按源码锚点给 `ssh2` 打补丁（协商证书算法、用证书公钥验握手、用户证书签名写回内层公钥算法名，并补上 `mlkem768x25519-sha256` 客户端，ML-KEM 来自 `@noble/post-quantum`），`npm install` 后与 `wrangler dev` / `deploy` 前自动幂等运行；升级 ssh2 若锚点失配会直接报错退出。新补丁只能追加，不能修改已有补丁插入的文字，否则已打过补丁的 `node_modules` 会被重复插入。
+- 算法偏好与证书实现：密钥交换和主机公钥偏好分别在 `algorithms.ts`、`hostkey.ts`，取舍见 [security.md](security.md#ssh-算法)。用户证书用 `certifiedKey` 包装临时私钥对象，仅覆写 `type` 和 `getPublicSSH()` 返回证书，通过 `authHandler` 交由 ssh2 签名；证书解析、校验与签发在 `sshcert.ts`，单测用本机 `ssh-keygen` 交叉验证。
 - 提权逻辑拆在纯函数 `privilege.ts`。网页终端每标签独立连接，发送缓冲超 8 MiB 时暂停读远端输出。
 
 ### 多语言

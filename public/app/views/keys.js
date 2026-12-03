@@ -1,4 +1,4 @@
-// 密钥库页：生成 ed25519、导入私钥、查看/复制公钥、一键安装到机器、删除
+// 密钥库页：生成密钥（默认 P-384）、导入私钥、查看/复制公钥、一键安装到机器、删除
 
 import { actorLabel } from '../actor.js';
 import { createKey, deleteKey, installKey, listConnections, listKeys } from '../api.js';
@@ -21,21 +21,25 @@ import {
   svgIcon,
   tagList,
   toast,
+  withTip,
 } from '../dom.js';
-import { openHostKeyModal } from '../hostkey.js';
+import { openHostKeyModal, weakKeyBadge } from '../hostkey.js';
 import { t } from '../i18n.js';
 
 const PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
 
-// 和网关 KEY_ALGORITHMS 一一对应
+// 256 位椭圆曲线：还能生成（老服务器可能只认它们），选项上标「不推荐」
+const WEAK_ALGORITHMS = ['ed25519', 'ecdsa-p256'];
+
+// 和网关 KEY_ALGORITHMS 一一对应（推荐算法排前面）
 const ALGORITHMS = [
-  ['ed25519', 'Ed25519'],
-  ['ecdsa-p256', 'ECDSA P-256'],
   ['ecdsa-p384', 'ECDSA P-384'],
   ['ecdsa-p521', 'ECDSA P-521'],
-  ['rsa-2048', 'RSA 2048'],
   ['rsa-3072', 'RSA 3072'],
   ['rsa-4096', 'RSA 4096'],
+  ['rsa-2048', 'RSA 2048'],
+  ['ed25519', 'Ed25519'],
+  ['ecdsa-p256', 'ECDSA P-256'],
 ];
 
 export function renderKeys(container, ctx) {
@@ -147,7 +151,13 @@ export function renderKeys(container, ctx) {
     const algoSelect = h(
       'select',
       { id: 'gen-key-algo', class: 'select' },
-      ALGORITHMS.map(([v, label]) => h('option', { value: v, selected: v === 'ed25519' }, label)),
+      ALGORITHMS.map(([v, label]) =>
+        h(
+          'option',
+          { value: v, selected: v === 'ecdsa-p384' },
+          WEAK_ALGORITHMS.includes(v) ? t('{name}（不推荐）', { name: label }) : label,
+        ),
+      ),
     );
     const submitBtn = h('button', { type: 'submit', class: 'btn btn-primary' }, t('生成'));
     const cancelBtn = h(
@@ -200,7 +210,10 @@ export function renderKeys(container, ctx) {
       h(
         'div',
         { class: 'field' },
-        h('label', { class: 'field-label', for: 'gen-key-algo' }, t('算法')),
+        withTip(
+          h('label', { class: 'field-label', for: 'gen-key-algo' }, t('算法')),
+          t('默认 P-384；Ed25519 和 P-256 仅用于不支持其他算法的旧服务器（256 位椭圆曲线已不再推荐）。'),
+        ),
         algoSelect,
       ),
       h(
@@ -609,6 +622,10 @@ export function renderKeys(container, ctx) {
                       'div',
                       { class: 'tag-list key-meta' },
                       h('span', { class: 'badge badge-neutral mono' }, k.keyType),
+                      weakKeyBadge(
+                        k.keyType,
+                        t('256 位椭圆曲线，安全性可能已被削弱；建议改用 P-384 或 RSA 3072+ 新密钥安装并替换'),
+                      ),
                       k.encrypted ? h('span', { class: 'badge badge-warning' }, t('带口令')) : null,
                     ),
                     k.comment && k.comment !== k.name

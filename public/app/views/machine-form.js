@@ -25,7 +25,7 @@ import {
   toast,
   withTip,
 } from '../dom.js';
-import { sshKeygenCommand } from '../hostkey.js';
+import { kexInfo, sshKeygenCommand } from '../hostkey.js';
 import { t } from '../i18n.js';
 import { cssMs } from '../motion.js';
 
@@ -1233,6 +1233,7 @@ export function renderMachineForm(container, ctx, { mode }) {
                     }),
                   )
                 : null,
+              res.kex ? h('span', null, ...richText(t('密钥交换：{kex}'), { kex: kexInfo(res.kex) })) : null,
             ),
           ),
         );

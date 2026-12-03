@@ -30,7 +30,7 @@ import {
   swapContent,
   toast,
 } from '../dom.js';
-import { hostCaFor, openHostKeyModal, renderProbePanel } from '../hostkey.js';
+import { hostCaFor, kexInfo, openHostKeyModal, renderProbePanel } from '../hostkey.js';
 import { t } from '../i18n.js';
 import { renderLedger } from '../ledger.js';
 import { osIcon } from '../os-icons.js';
@@ -222,6 +222,7 @@ export function renderMachineDetail(container, ctx) {
                     keyType: h('code', { class: 'mono-inline' }, res.keyType),
                   }),
             ),
+            res.kex ? h('div', { class: 'alert-body' }, ...richText(t('密钥交换：{kex}'), { kex: kexInfo(res.kex) })) : null,
             res.hostCa
               ? h(
                   'div',

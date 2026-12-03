@@ -1,12 +1,15 @@
 import { createHash } from 'node:crypto';
 
-/** 允许登记和协商的主机公钥类型 */
+/**
+ * 允许登记和协商的主机公钥类型，顺序就是协商时的偏好：RSA、P-384、P-521 在前，
+ * 256 位曲线（Ed25519、P-256）只在服务器没有别的公钥时用（见 docs/security.md「SSH 算法」）
+ */
 export const HOST_KEY_TYPES = [
-  'ssh-ed25519',
-  'ecdsa-sha2-nistp256',
+  'ssh-rsa',
   'ecdsa-sha2-nistp384',
   'ecdsa-sha2-nistp521',
-  'ssh-rsa',
+  'ssh-ed25519',
+  'ecdsa-sha2-nistp256',
 ] as const;
 
 export function isHostKeyType(t: unknown): t is string {
@@ -35,13 +38,16 @@ export function normalizeFingerprint(fp: string): string | null {
   return m ? `SHA256:${m[1]}` : null;
 }
 
-/** 把已登记的公钥类型映射成 ssh2 的 serverHostKey 算法列表，强制协商出已登记的类型 */
-export function hostKeyAlgorithms(keyTypes: string[]): string[] {
+/**
+ * 把公钥类型映射成 ssh2 的 serverHostKey 算法列表，强制协商出这些类型。
+ * 按 HOST_KEY_TYPES 的偏好排序，和传进来的顺序无关
+ */
+export function hostKeyAlgorithms(keyTypes: readonly string[]): string[] {
   const out: string[] = [];
-  for (const t of keyTypes) {
-    if (!isHostKeyType(t)) continue;
+  for (const t of HOST_KEY_TYPES) {
+    if (!keyTypes.includes(t)) continue;
     if (t === 'ssh-rsa') out.push('rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa');
     else out.push(t);
   }
-  return [...new Set(out)];
+  return out;
 }

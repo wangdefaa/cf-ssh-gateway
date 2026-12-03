@@ -1,9 +1,11 @@
-// 给 ssh2 1.17.0 打补丁，让它认 OpenSSH 证书（wrangler dev / deploy 前和 npm install 后自动执行）：
+// 给 ssh2 1.17.0 打补丁（wrangler dev / deploy 前和 npm install 后自动执行）：
 // - 主机证书：可以协商 *-cert-v01@openssh.com 主机公钥算法，握手签名用证书里面的公钥核对。
 //   证书本身（CA 签名、主机名、有效期）由网关的 hostVerifier 核对（src/sshcert.ts），ssh2 不看。
-// - 用户证书：用 ssh-ed25519 证书登录时，签名里写 ssh-ed25519，而不是证书的算法名。
+// - 用户证书：用 ssh-ed25519、ECDSA 证书登录时，签名里写里面那把公钥的算法名，而不是证书的算法名。
+// - 后量子密钥交换：mlkem768x25519-sha256（ML-KEM-768 + X25519 混合，OpenSSH 9.9 起支持），只实现客户端。
+//   ssh2 的握手是同步的，运行时的 ML-KEM 只有异步的 WebCrypto，所以 ML-KEM 用 @noble/post-quantum。
 // 补丁按原文锚点替换，锚点对不上（ssh2 换了版本、文件被改过）就报错退出，不会悄悄带着没打补丁的 ssh2 上线。
-// 已经打过的不重复打。
+// 已经打过的不重复打。新补丁只能追加，不要改已有补丁替换成的内容：已经打过补丁的 node_modules 会对不上锚点。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +14,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIR = path.join(ROOT, 'node_modules', 'ssh2');
 const VERSION = '1.17.0';
 const MARK = 'cfssh-cert-patch';
+const PQ_MARK = 'cfssh-pq-patch';
 
 const PATCHES = {
   'lib/protocol/constants.js': [
@@ -29,6 +32,14 @@ const PATCHES = {
   'rsa-sha2-512-cert-v01@openssh.com',
   'rsa-sha2-256-cert-v01@openssh.com',
 ]);`,
+    ],
+    [
+      `const SUPPORTED_KEX = DEFAULT_KEX.concat([
+`,
+      `const SUPPORTED_KEX = DEFAULT_KEX.concat([
+  // ${PQ_MARK}: ML-KEM-768 + X25519 hybrid, only negotiated when listed explicitly
+  'mlkem768x25519-sha256',
+`,
     ],
   ],
   'lib/protocol/kex.js': [
@@ -125,6 +136,91 @@ const CFSSH_HOST_CERTS = {
                 // FALLTHROUGH
                 default:`,
     ],
+    [
+      `  class ECDHExchange extends KeyExchange {
+`,
+      `  // ${PQ_MARK}: mlkem768x25519-sha256 (draft-ietf-sshm-mlkem-hybrid-kex), client side only.
+  // C_INIT = ML-KEM-768 public key || X25519 public key
+  // S_REPLY = ML-KEM-768 ciphertext || X25519 public key
+  // K = SHA-256(ML-KEM shared secret || X25519 shared secret), encoded as a string (not an mpint),
+  // which is what finish() and the key derivation produce for a raw buffer.
+  const { ml_kem768: CFSSH_MLKEM768 } = require('@noble/post-quantum/ml-kem.js');
+  // DER SubjectPublicKeyInfo prefix of a raw X25519 public key
+  const CFSSH_X25519_SPKI = Buffer.from('302a300506032b656e032100', 'hex');
+  class MlKem768X25519Exchange extends KeyExchange {
+    constructor(hashName, ...args) {
+      super(...args);
+
+      this.type = 'mlkem768x25519';
+      this.hashName = hashName;
+      this._keys = null;
+    }
+    generateKeys() {
+      if (this._keys)
+        return;
+      const kem = CFSSH_MLKEM768.keygen();
+      const ecdh = generateKeyPairSync('x25519');
+      const ecdhPublic =
+        ecdh.publicKey.export({ type: 'spki', format: 'der' }).slice(-32);
+      this._keys = {
+        kem,
+        ecdh,
+        public: Buffer.concat([Buffer.from(kem.publicKey), ecdhPublic]),
+      };
+    }
+    getPublicKey() {
+      this.generateKeys();
+      return this._keys.public;
+    }
+    convertPublicKey(key) {
+      return key;
+    }
+    computeSecret(serverReply) {
+      this.generateKeys();
+
+      try {
+        const ctLen = CFSSH_MLKEM768.lengths.cipherText;
+        if (serverReply.length !== ctLen + 32)
+          throw new Error('Invalid server reply length: ' + serverReply.length);
+        const kemSecret = CFSSH_MLKEM768.decapsulate(
+          serverReply.subarray(0, ctLen),
+          this._keys.kem.secretKey
+        );
+        const ecdhSecret = diffieHellman({
+          privateKey: this._keys.ecdh.privateKey,
+          publicKey: createPublicKey({
+            key: Buffer.concat([CFSSH_X25519_SPKI, serverReply.subarray(ctLen)]),
+            type: 'spki',
+            format: 'der',
+          }),
+        });
+        if (ecdhSecret.length !== 32 || ecdhSecret.every((b) => b === 0))
+          throw new Error('Invalid X25519 shared secret');
+        return createHash(this.hashName)
+                 .update(kemSecret)
+                 .update(ecdhSecret)
+                 .digest();
+      } catch (ex) {
+        return ex;
+      }
+    }
+  }
+
+  class ECDHExchange extends KeyExchange {
+`,
+    ],
+    [
+      `        case 'ecdh-sha2-nistp256':
+          return new ECDHExchange('prime256v1', 'sha256', ...args);`,
+      `        // ${PQ_MARK}: client only (args[1] is the protocol)
+        case 'mlkem768x25519-sha256':
+          if (args[1]._server)
+            break;
+          return new MlKem768X25519Exchange('sha256', ...args);
+
+        case 'ecdh-sha2-nistp256':
+          return new ECDHExchange('prime256v1', 'sha256', ...args);`,
+    ],
   ],
   'lib/protocol/Protocol.js': [
     [
@@ -181,6 +277,22 @@ const CFSSH_USER_CERT_SIG = {
 
       writeUInt32BE(packet, sigLen, p += sigAlgoLen);
       packet.set(signature, p += 4);`,
+    ],
+    [
+      `const CFSSH_USER_CERT_SIG = {
+  'ssh-ed25519-cert-v01@openssh.com': 'ssh-ed25519',
+};
+`,
+      `const CFSSH_USER_CERT_SIG = {
+  'ssh-ed25519-cert-v01@openssh.com': 'ssh-ed25519',
+};
+// ${PQ_MARK}: the gateway signs short-lived user certificates for P-384 keys
+Object.assign(CFSSH_USER_CERT_SIG, {
+  'ecdsa-sha2-nistp256-cert-v01@openssh.com': 'ecdsa-sha2-nistp256',
+  'ecdsa-sha2-nistp384-cert-v01@openssh.com': 'ecdsa-sha2-nistp384',
+  'ecdsa-sha2-nistp521-cert-v01@openssh.com': 'ecdsa-sha2-nistp521',
+});
+`,
     ],
   ],
 };

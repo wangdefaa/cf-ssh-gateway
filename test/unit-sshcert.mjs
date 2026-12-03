@@ -141,35 +141,44 @@ t('主机名通配', () => {
   assert.ok(!hostMatches('a.b', ['a?b'.replace('?', '[')]), '方括号按字面处理');
 });
 
-t('签发用户证书：ssh-keygen 认（解析时会核对 CA 签名），字段和请求一致', () => {
+t('签发用户证书：ssh-keygen 认（解析时会核对 CA 签名），字段和请求一致；ed25519 和 P-384 公钥都能签', () => {
   newKey('user', 'ed25519');
-  for (const ca of ['ca-ed', 'ca-ec', 'ca-rsa']) {
-    const now = Math.floor(Date.now() / 1000);
-    const cert = signUserCert(
-      {
-        userKey: pubBlob('user.pub'),
-        principals: ['deploy'],
-        keyId: 'cf-ssh-gateway web-1',
-        validAfter: now - 60,
-        validBefore: now + 300,
-        extensions: ['permit-pty', 'permit-port-forwarding'],
-        serial: 42n,
-        nonce: new Uint8Array(32).fill(7),
-      },
-      fs.readFileSync(file(ca), 'utf8'),
-    );
-    fs.writeFileSync(file('user-cert.pub'), `ssh-ed25519-cert-v01@openssh.com ${Buffer.from(cert).toString('base64')}\n`);
-    const out = keygen('-L', '-f', file('user-cert.pub'));
-    assert.match(out, /ssh-ed25519-cert-v01@openssh.com user certificate/, ca);
-    assert.match(out, /Key ID: "cf-ssh-gateway web-1"/);
-    assert.match(out, /Serial: 42/);
-    assert.match(out, /Principals:\s+deploy/);
-    assert.match(out, /permit-port-forwarding[\s\S]*permit-pty/);
-    const c = parseCert(cert);
-    assert.equal(c.certType, 1);
-    assert.ok(verifyCaSignature(c.caKey, c.signed, c.signature), ca);
-    assert.equal(sha256Fingerprint(c.caKey), sha256Fingerprint(pubBlob(`${ca}.pub`)));
+  keygen('-q', '-t', 'ecdsa', '-b', '384', '-N', '', '-C', 'user384', '-f', file('user384'));
+  const req = (userKey, now) => ({
+    userKey,
+    principals: ['deploy'],
+    keyId: 'cf-ssh-gateway web-1',
+    validAfter: now - 60,
+    validBefore: now + 300,
+    extensions: ['permit-pty', 'permit-port-forwarding'],
+    serial: 42n,
+    nonce: new Uint8Array(32).fill(7),
+  });
+  for (const [user, certType] of [
+    ['user', 'ssh-ed25519-cert-v01@openssh.com'],
+    ['user384', 'ecdsa-sha2-nistp384-cert-v01@openssh.com'],
+  ]) {
+    for (const ca of ['ca-ed', 'ca-ec', 'ca-rsa']) {
+      const cert = signUserCert(req(pubBlob(`${user}.pub`), Math.floor(Date.now() / 1000)), fs.readFileSync(file(ca), 'utf8'));
+      fs.writeFileSync(file('user-cert.pub'), `${certType} ${Buffer.from(cert).toString('base64')}\n`);
+      const out = keygen('-L', '-f', file('user-cert.pub'));
+      assert.match(out, new RegExp(`${certType} user certificate`), `${user} / ${ca}`);
+      assert.match(out, /Key ID: "cf-ssh-gateway web-1"/);
+      assert.match(out, /Serial: 42/);
+      assert.match(out, /Principals:\s+deploy/);
+      assert.match(out, /permit-port-forwarding[\s\S]*permit-pty/);
+      const c = parseCert(cert);
+      assert.equal(c.type, certType);
+      assert.equal(c.certType, 1);
+      assert.equal(sha256Fingerprint(c.key), sha256Fingerprint(pubBlob(`${user}.pub`)), '证书里是这把用户公钥');
+      assert.ok(verifyCaSignature(c.caKey, c.signed, c.signature), ca);
+      assert.equal(sha256Fingerprint(c.caKey), sha256Fingerprint(pubBlob(`${ca}.pub`)));
+    }
   }
+  // RSA 用户公钥不签；公钥 blob 多出数据时拒绝
+  assert.throws(() => signUserCert(req(pubBlob('h3.pub'), 0), fs.readFileSync(file('ca-ed'), 'utf8')), /不签这种用户公钥/);
+  const padded = new Uint8Array([...pubBlob('user384.pub'), 0]);
+  assert.throws(() => signUserCert(req(padded, 0), fs.readFileSync(file('ca-ed'), 'utf8')), /用户公钥格式不对/);
 });
 
 console.log(`\n通过 ${passed}，失败 ${failures.length}${failures.length ? '：' + failures.join('；') : ''}`);

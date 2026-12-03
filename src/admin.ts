@@ -741,7 +741,7 @@ export async function adminRoute(
     let input: KeyRequest;
     if (b.generate === true) {
       if (b.privateKey !== undefined) throw new HttpError(400, 'generate 和 privateKey 只能二选一');
-      const algo = b.algorithm ?? 'ed25519';
+      const algo = b.algorithm ?? 'ecdsa-p384';
       if (!isKeyAlgorithm(algo)) throw new HttpError(400, `algorithm 只能是 ${KEY_ALGORITHMS.join('、')}`);
       input = { name, comment, generate: true, algorithm: algo };
     } else {

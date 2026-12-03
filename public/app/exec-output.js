@@ -130,7 +130,7 @@ export function openExecOutput(row, command) {
         h('dd', { class: 'mono exec-out-cmd' }, typeof command === 'function' ? command() : row.detail || ''),
       ),
       content,
-      h('p', { class: 'field-hint' }, t('输出按原样保存、不打码，可能包含密码或密钥。每次查看均记入审计。')),
+      h('p', { class: 'field-hint' }, t('输出按原样保存、不打码，可能包含密码或密钥。')),
     ),
     footer: [closeBtn],
     onClose: () => {

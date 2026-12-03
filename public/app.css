@@ -2440,6 +2440,15 @@ a.tag:hover {
   color: var(--acc);
 }
 
+/* 密钥交换算法加后量子标记，能嵌在一行文字里 */
+.kex-info {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  vertical-align: middle;
+}
+
 /* 提示块：左侧一道细线，不加底色框 */
 .alert {
   display: flex;

@@ -167,9 +167,9 @@ For larger fleets, certificates remove the need to trust fingerprints per host o
 
 ```bash
 # -n lists the host value configured in the gateway (comma-separated if multiple)
-ssh-keygen -s host_ca -h -I web-1 -n web-1.example.com,10.0.0.5 -V +52w ssh_host_ed25519_key.pub
-# Copy ssh_host_ed25519_key-cert.pub to /etc/ssh/ on the target, add to sshd_config, and reload sshd:
-HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub
+ssh-keygen -s host_ca -h -I web-1 -n web-1.example.com,10.0.0.5 -V +52w ssh_host_rsa_key.pub
+# Copy ssh_host_rsa_key-cert.pub to /etc/ssh/ on the target, add to sshd_config, and reload sshd:
+HostCertificate /etc/ssh/ssh_host_rsa_key-cert.pub
 ```
 
 **User certificates**: generate a dedicated key in the Key vault as your user CA (do not reuse a direct-login key), put its public key on targets (e.g. `/etc/ssh/cfssh_user_ca.pub`), add `TrustedUserCAKeys /etc/ssh/cfssh_user_ca.pub` to `sshd_config`, and reload sshd. Select that key on the machine and choose "Short-lived certificate". Each connection then signs a 5-minute certificate scoped strictly to that machine's username.

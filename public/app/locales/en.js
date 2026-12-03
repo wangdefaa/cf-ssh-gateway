@@ -834,7 +834,7 @@ export default {
   '已删除命令输出 {n} 份、终端录像 {m} 段，还有没删完的，再点一次接着删':
     'Deleted saved output: {n}, recordings: {m}. More remain; click again to continue.',
   '已删除命令输出 {n} 份、终端录像 {m} 段': 'Deleted saved output: {n}, recordings: {m}',
-  查看和清理输出: 'Output views and cleanup',
+  命令输出清理: 'Command output cleanup',
   只存了开头和结尾: 'only the beginning and the end were saved',
   没有输出: 'No output',
   '输出已过保留期限，清理掉了': 'Output passed its retention period and was deleted',
@@ -843,8 +843,8 @@ export default {
   '中间省略 {size}': '{size} omitted in the middle',
   '输出超过了单次保存的上限，只存了每一路的开头和结尾，中间的没有存。':
     'The output exceeded the per-command limit, so only the beginning and the end of each stream were saved. The middle was not saved.',
-  '输出按原样保存、不打码，可能包含密码或密钥。每次查看均记入审计。':
-    'Output is saved verbatim without redaction and may contain passwords or keys. Every view is audited.',
+  '输出按原样保存、不打码，可能包含密码或密钥。':
+    'Output is saved verbatim without redaction and may contain passwords or keys.',
 
   // 终端录像（审计页的回放、终端页的标记）
   回放: 'Replay',
@@ -1151,4 +1151,22 @@ export default {
   直接用这把密钥: 'Use this key directly',
   签发短期证书: 'Short-lived certificate',
   '没登记指纹，主机出示 {ca} 签发的证书时可以连': 'Fingerprint not registered; can connect when the host presents a certificate signed by {ca}',
+  不推荐: 'Not recommended',
+  后量子: 'Post-quantum',
+  非后量子: 'Not post-quantum',
+  密钥交换: 'Key exchange',
+  '密钥交换：{kex}': 'Key exchange: {kex}',
+  '{name}（不推荐）': '{name} (not recommended)',
+  '服务器升级到 OpenSSH 9.9+ 后会自动改用后量子密钥交换':
+    'Upgrade the server to OpenSSH 9.9+ and the gateway switches to post-quantum key exchange automatically',
+  '256 位椭圆曲线，安全性可能已被削弱；仅在服务器没有 RSA 或 P-384 主机公钥时使用':
+    'A 256-bit elliptic curve that may be weakened; use only when the server has no RSA or P-384 host key',
+  '默认 P-384；Ed25519 和 P-256 仅用于不支持其他算法的旧服务器（256 位椭圆曲线已不再推荐）。':
+    'P-384 by default; use Ed25519 or P-256 only for old servers that accept nothing else (256-bit curves are no longer recommended).',
+  '256 位椭圆曲线，安全性可能已被削弱；建议改用 P-384 或 RSA 3072+ 新密钥安装并替换':
+    'A 256-bit elliptic curve that may be weakened; generate and install a P-384 or RSA 3072+ key to replace it',
+  '256 位椭圆曲线，安全性可能已被削弱；建议换用 P-384 或 RSA 3072+ 主机 CA':
+    'A 256-bit elliptic curve that may be weakened; switch to a P-384 or RSA 3072+ host CA',
+  '256 位椭圆曲线，安全性可能已被削弱；重新探测可优先获取 RSA 或 P-384 公钥，登记新指纹后再删除此条':
+    'A 256-bit elliptic curve that may be weakened; probe again to prefer RSA or P-384, trust the new fingerprint, then delete this entry',
 };

@@ -22,7 +22,7 @@ import {
   toast,
   withTip,
 } from '../dom.js';
-import { openHostKeyModal } from '../hostkey.js';
+import { openHostKeyModal, weakKeyBadge } from '../hostkey.js';
 import { t } from '../i18n.js';
 
 export function renderKnownHosts(container, ctx) {
@@ -129,7 +129,16 @@ export function renderKnownHosts(container, ctx) {
               'tr',
               { dataset: { rowKey: ca.id } },
               h('td', { dataset: { label: t('名称') }, class: 'mono nowrap' }, ca.name),
-              h('td', { dataset: { label: t('类型') } }, h('span', { class: 'badge badge-neutral mono' }, ca.keyType)),
+              h(
+                'td',
+                { dataset: { label: t('类型') } },
+                h(
+                  'div',
+                  { class: 'tag-list' },
+                  h('span', { class: 'badge badge-neutral mono' }, ca.keyType),
+                  weakKeyBadge(ca.keyType, t('256 位椭圆曲线，安全性可能已被削弱；建议换用 P-384 或 RSA 3072+ 主机 CA')),
+                ),
+              ),
               h(
                 'td',
                 { dataset: { label: t('公钥指纹') } },
@@ -198,7 +207,7 @@ export function renderKnownHosts(container, ctx) {
       id: 'ca-key',
       class: 'textarea mono',
       rows: 4,
-      placeholder: 'ssh-ed25519 AAAA… host-ca\n@cert-authority *.example.com ssh-ed25519 AAAA…',
+      placeholder: 'ecdsa-sha2-nistp384 AAAA… host-ca\n@cert-authority *.example.com ecdsa-sha2-nistp384 AAAA…',
       spellcheck: 'false',
     });
     const hostsInput = h('input', {
@@ -356,7 +365,19 @@ export function renderKnownHosts(container, ctx) {
                   'tr',
                   { dataset: { rowKey: `${kh.host}:${kh.port}/${kh.key_type}` } },
                   h('td', { dataset: { label: t('主机') }, class: 'mono nowrap' }, `${kh.host}:${kh.port}`),
-                  h('td', { dataset: { label: t('类型') } }, h('span', { class: 'badge badge-neutral mono' }, kh.key_type)),
+                  h(
+                    'td',
+                    { dataset: { label: t('类型') } },
+                    h(
+                      'div',
+                      { class: 'tag-list' },
+                      h('span', { class: 'badge badge-neutral mono' }, kh.key_type),
+                      weakKeyBadge(
+                        kh.key_type,
+                        t('256 位椭圆曲线，安全性可能已被削弱；重新探测可优先获取 RSA 或 P-384 公钥，登记新指纹后再删除此条'),
+                      ),
+                    ),
+                  ),
                   h(
                     'td',
                     { dataset: { label: t('公钥指纹') } },

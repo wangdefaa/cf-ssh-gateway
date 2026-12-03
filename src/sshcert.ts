@@ -20,14 +20,14 @@ const CERT_KEY: Record<string, { key: string; fields: number }> = {
   'ssh-rsa-cert-v01@openssh.com': { key: 'ssh-rsa', fields: 2 },
 };
 
-/** 主机出示证书时协商的算法（排在普通公钥前面），顺序就是偏好 */
+/** 主机出示证书时协商的算法（排在普通公钥前面），顺序就是偏好：和 HOST_KEY_TYPES 一样，256 位曲线排后面 */
 export const HOST_CERT_ALGORITHMS = [
-  'ssh-ed25519-cert-v01@openssh.com',
-  'ecdsa-sha2-nistp256-cert-v01@openssh.com',
-  'ecdsa-sha2-nistp384-cert-v01@openssh.com',
-  'ecdsa-sha2-nistp521-cert-v01@openssh.com',
   'rsa-sha2-512-cert-v01@openssh.com',
   'rsa-sha2-256-cert-v01@openssh.com',
+  'ecdsa-sha2-nistp384-cert-v01@openssh.com',
+  'ecdsa-sha2-nistp521-cert-v01@openssh.com',
+  'ssh-ed25519-cert-v01@openssh.com',
+  'ecdsa-sha2-nistp256-cert-v01@openssh.com',
 ];
 
 /** 能当 CA 的公钥类型（签名算法另外限制：RSA 只认 SHA-2） */
@@ -395,8 +395,11 @@ export function parseCaLine(line: string): { keyType: string; key: Uint8Array; h
 
 // ---------- 用户证书 ----------
 
+/** 能签用户证书的公钥类型（证书登录时网关临时生成的那把用 P-384） */
+const USER_CERT_KEY_TYPES = ['ssh-ed25519', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521'];
+
 export interface UserCertRequest {
-  /** 要被签的公钥 blob（ssh-ed25519） */
+  /** 要被签的公钥 blob（ssh-ed25519 或 ECDSA） */
   userKey: Uint8Array;
   principals: string[];
   keyId: string;
@@ -425,20 +428,26 @@ function caSign(ca: ParsedKey, data: Uint8Array): Uint8Array {
 }
 
 /**
- * 签一张 ssh-ed25519 用户证书。ca 是密钥库里那把私钥（OpenSSH / PEM 文本），返回证书 blob
+ * 签一张用户证书（ssh-ed25519 或 ECDSA 公钥）。ca 是密钥库里那把私钥（OpenSSH / PEM 文本），返回证书 blob
  */
 export function signUserCert(req: UserCertRequest, caPrivateKey: string, passphrase?: string): Uint8Array {
-  if (blobType(req.userKey) !== 'ssh-ed25519') throw new CertError('只签 ssh-ed25519 的用户公钥');
+  const keyType = blobType(req.userKey);
+  if (!USER_CERT_KEY_TYPES.includes(keyType)) throw new CertError(`不签这种用户公钥: ${keyType}`);
   const ca = parseOne(Buffer.from(caPrivateKey), passphrase);
   if (!CA_KEY_TYPES.includes(ca.type)) throw new CertError(`这种密钥不能当用户 CA: ${ca.type}`);
+  // 证书里紧跟 nonce 的是公钥 blob 去掉类型名之后的各字段（ed25519 一个，ECDSA 是曲线名和点），原样照抄
+  const certType = `${keyType}-cert-v01@openssh.com`;
   const pk = new Reader(req.userKey);
   pk.text();
-  const pkField = pk.bytes();
+  const start = pk.pos;
+  for (let i = 0; i < CERT_KEY[certType].fields; i++) pk.bytes();
+  if (!pk.done()) throw new CertError('用户公钥格式不对');
+  const keyFields = req.userKey.subarray(start);
   const exts = [...new Set(req.extensions)].sort();
   const body = concat(
-    sshString('ssh-ed25519-cert-v01@openssh.com'),
+    sshString(certType),
     sshString(req.nonce),
-    sshString(pkField),
+    keyFields,
     u64(req.serial),
     u32(CERT_USER),
     sshString(req.keyId),
@@ -456,13 +465,13 @@ export function signUserCert(req: UserCertRequest, caPrivateKey: string, passphr
 /**
  * 给 ssh2 用的「带证书的私钥」：签名用临时私钥，出示的公钥换成证书。
  * ssh2 认的是它自己解析出来的私钥对象，这里在它上面套一层，只改类型和公钥 blob
- * （出示证书时签名的算法名由补丁改回 ssh-ed25519，见 scripts/patch-ssh2.mjs）
+ * （出示证书时签名的算法名由补丁改回里面那把公钥的算法名，见 scripts/patch-ssh2.mjs）
  */
 export function certifiedKey(privateKey: string, cert: Uint8Array): unknown {
   const base = parseOne(Buffer.from(privateKey));
   const certBuf = Buffer.from(cert);
   return Object.create(base, {
-    type: { value: 'ssh-ed25519-cert-v01@openssh.com', enumerable: true },
+    type: { value: blobType(cert), enumerable: true },
     getPublicSSH: { value: () => certBuf },
   });
 }

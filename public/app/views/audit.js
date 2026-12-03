@@ -44,7 +44,7 @@ function actionOptions() {
   return [
     ['', t('全部动作')],
     ['exec', t('命令')],
-    ['exec.output.', t('查看和清理输出')],
+    ['exec.output.', t('命令输出清理')],
     ['recording.', t('查看和清理录像')],
     ['shell', t('终端')],
     ['run', t('任务')],

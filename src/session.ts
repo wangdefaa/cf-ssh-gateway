@@ -23,6 +23,7 @@ import { type TokenScope, fileAccessDenied, scopeDenied } from './scope';
 import { redactCommand } from './redact';
 import { SETTLE_MS, TermAuditor, type CmdRecord } from './termaudit';
 import { HOST_KEY_TYPES, fingerprintOf, hostKeyAlgorithms, isHostKeyType, keyTypeOf } from './hostkey';
+import { KEX_ALGORITHMS, negotiatedKex } from './algorithms';
 import {
   HOST_CERT_ALGORITHMS,
   type HostCa,
@@ -111,7 +112,8 @@ interface Live {
   hostKey?: HostKeySeen;
 }
 
-type HostKeySeen = { keyType: string; fingerprint: string; hostCa?: string };
+/** kex 是这次握手协商出的密钥交换算法 */
+type HostKeySeen = { keyType: string; fingerprint: string; hostCa?: string; kex?: string };
 
 /**
  * 登录用的凭据：保存的密码或私钥；或者用密钥库的密钥签好的短期证书
@@ -492,7 +494,7 @@ export class SshSession extends DurableObject<Env> {
   }
 
   /**
-   * 临时生成一把 ed25519 密钥，用 ca（密钥库里那把私钥）给它签一张几分钟有效的用户证书。
+   * 临时生成一把 P-384 密钥，用 ca（密钥库里那把私钥）给它签一张几分钟有效的用户证书。
    * 证书只写这台机器的用户名，Key ID 写机器名，目标机的 sshd 日志里能看到
    */
   private async userCertSecret(
@@ -501,7 +503,7 @@ export class SshSession extends DurableObject<Env> {
     username: string,
     jump: boolean,
   ): Promise<AuthSecret> {
-    const eph = await generateKey('ed25519', 'cf-ssh-gateway');
+    const eph = await generateKey('ecdsa-p384', 'cf-ssh-gateway');
     const userKey = b64decode(eph.publicKey.split(' ')[1]);
     const now = Math.floor(Date.now() / 1000);
     const serial = new DataView(crypto.getRandomValues(new Uint8Array(8)).buffer).getBigUint64(0) >> 1n;
@@ -673,7 +675,7 @@ export class SshSession extends DurableObject<Env> {
             if (!rec && cert) {
               const chk = checkHostCert(cert, conn.host, cas, Date.now());
               if (chk.ok) {
-                hostKey = { keyType: type, fingerprint: fp, hostCa: chk.ca.name };
+                hostKey = { keyType: type, fingerprint: fp, hostCa: chk.ca.name, kex: negotiatedKex(client) };
                 return true;
               }
               problem = new GwError(
@@ -705,7 +707,7 @@ export class SshSession extends DurableObject<Env> {
               );
               return false;
             }
-            hostKey = { keyType: type, fingerprint: fp };
+            hostKey = { keyType: type, fingerprint: fp, kex: negotiatedKex(client) };
             return true;
           }) as never,
           // 第二道闸：主机校验通过之前不给出任何认证方式；每条连接只尝试一次自己的凭据
@@ -720,12 +722,16 @@ export class SshSession extends DurableObject<Env> {
             return 'password' in secret ? 'password' : 'publickey';
           }) as never,
         };
-        // 登记过公钥：只协商登记过的类型（证书不起作用）。没登记、但有主机 CA 负责这个主机名：先请主机出示证书
-        if (known.length) {
-          cfg.algorithms = { serverHostKey: hostKeyAlgorithms(known.map((k) => k.key_type)) as never };
-        } else if (casFor(conn.host, cas).length) {
-          cfg.algorithms = { serverHostKey: [...HOST_CERT_ALGORITHMS, ...hostKeyAlgorithms([...HOST_KEY_TYPES])] as never };
-        }
+        // 登记过公钥：只协商登记过的类型（证书不起作用）。没登记、但有主机 CA 负责这个主机名：先请主机出示证书。
+        // 都没有：按偏好协商，和 probe 一样，412 报出的指纹才对得上 trust-host 登记时看到的
+        cfg.algorithms = {
+          kex: KEX_ALGORITHMS,
+          serverHostKey: known.length
+            ? hostKeyAlgorithms(known.map((k) => k.key_type))
+            : casFor(conn.host, cas).length
+              ? [...HOST_CERT_ALGORITHMS, ...hostKeyAlgorithms(HOST_KEY_TYPES)]
+              : hostKeyAlgorithms(HOST_KEY_TYPES),
+        } as never;
         if ('password' in secret) cfg.password = secret.password;
         else if ('privateKey' in secret) {
           cfg.privateKey = secret.privateKey;
@@ -1480,7 +1486,7 @@ export class SshSession extends DurableObject<Env> {
     conn: Pick<ConnRow, 'host' | 'port' | 'username' | 'network' | 'jump_hosts'>,
     keyTypes?: string[],
     jumps?: ConnRow[],
-  ): Promise<{ keyType: string; fingerprint: string }> {
+  ): Promise<{ keyType: string; fingerprint: string; kex?: string }> {
     const algos = keyTypes?.length ? hostKeyAlgorithms(keyTypes) : undefined;
     if (keyTypes?.length && !algos?.length) throw new GwError(400, `不支持的公钥类型: ${keyTypes.join(', ')}`);
     const route = jumps ?? (await this.loadJumps(conn));
@@ -1509,7 +1515,7 @@ export class SshSession extends DurableObject<Env> {
     }
     const client = new Client();
     return new Promise((resolve, reject) => {
-      let got: { keyType: string; fingerprint: string } | undefined;
+      let got: { keyType: string; fingerprint: string; kex?: string } | undefined;
       let settled = false;
       const done = (err?: unknown) => {
         if (settled) return;
@@ -1531,12 +1537,12 @@ export class SshSession extends DurableObject<Env> {
         readyTimeout: READY_TIMEOUT,
         hostVerifier: ((key: Buffer) => {
           const blob = new Uint8Array(key.buffer, key.byteOffset, key.byteLength);
-          got = { keyType: keyTypeOf(blob), fingerprint: fingerprintOf(blob) };
+          got = { keyType: keyTypeOf(blob), fingerprint: fingerprintOf(blob), kex: negotiatedKex(client) };
           return false;
         }) as never,
         authHandler: (() => false) as never,
       };
-      if (algos) cfg.algorithms = { serverHostKey: algos as never };
+      cfg.algorithms = { kex: KEX_ALGORITHMS, serverHostKey: algos ?? hostKeyAlgorithms(HOST_KEY_TYPES) } as never;
       try {
         client.connect(cfg);
       } catch (e) {

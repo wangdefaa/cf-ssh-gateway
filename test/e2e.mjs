@@ -82,7 +82,10 @@ async function mcp(msg) {
 
 const key = (f) => fs.readFileSync(path.join(FX, f), 'utf8');
 const base = { host: '127.0.0.1', port: 2222, username: 'tester' };
-const hostFp = execFileSync('docker', ['exec', 'cf-ssh-gateway-testsshd', 'ssh-keygen', '-lf', '/etc/ssh/ssh_host_ed25519_key.pub'], { encoding: 'utf8' }).split(' ')[1];
+const sshdFp = (f) => execFileSync('docker', ['exec', 'cf-ssh-gateway-testsshd', 'ssh-keygen', '-lf', f], { encoding: 'utf8' }).split(' ')[1];
+// 网关优先协商 RSA 主机公钥（256 位曲线排在后面），没指定类型时登记的是 RSA 那把
+const hostFp = sshdFp('/etc/ssh/ssh_host_rsa_key.pub');
+const edFp = sshdFp('/etc/ssh/ssh_host_ed25519_key.pub');
 
 console.log('准备连接…');
 await api('POST', '/v1/admin/known-hosts/delete', { json: { host: '127.0.0.1', port: 2222 } });
@@ -120,6 +123,20 @@ await t('trust-host 正确指纹登记', async () => {
   const r = cli(['trust-host', '--fingerprint', hostFp, 't-pw']);
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /已登记/);
+});
+await t('探测和测试连接：主机公钥是 RSA，密钥交换是后量子的 mlkem768x25519-sha256', async () => {
+  const pr = await api('POST', '/v1/admin/probe', { json: { connection: 't-pw' } });
+  assert.equal(pr.status, 200, JSON.stringify(pr.data));
+  assert.equal(pr.data.keyType, 'ssh-rsa');
+  assert.equal(pr.data.registered, 'match');
+  assert.equal(pr.data.kex, 'mlkem768x25519-sha256');
+  const ed = await api('POST', '/v1/admin/probe', { json: { connection: 't-pw', keyTypes: ['ssh-ed25519'] } });
+  assert.equal(ed.data.fingerprint, edFp);
+  assert.equal(ed.data.registered, 'none');
+  const r = await api('POST', '/v1/admin/test', { json: { connection: 't-pw' } });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.keyType, 'ssh-rsa');
+  assert.equal(r.data.kex, 'mlkem768x25519-sha256');
 });
 await t('登记记录被篡改时拒绝连接（409）', async () => {
   execFileSync('npx', ['wrangler', 'd1', 'execute', 'DB', '--local', '--command',
@@ -441,7 +458,7 @@ await t('trust-host 错指纹时不回显握手指纹', async () => {
   assert.equal(r.status, 400);
   assert.ok(!JSON.stringify(r.data).includes(hostFp));
 });
-await t('主机已登记 ed25519 时，API token 不能追加 ECDSA，管理 token 可以', async () => {
+await t('主机已登记 RSA 时，API token 不能追加 ECDSA，管理 token 可以', async () => {
   const pr = await api('POST', '/v1/admin/probe', { json: { connection: 't-ed', keyTypes: ['ecdsa-sha2-nistp256'] } });
   assert.equal(pr.data.keyType, 'ecdsa-sha2-nistp256');
   const body = { connection: 't-ed', fingerprint: pr.data.fingerprint, keyType: 'ecdsa-sha2-nistp256' };
@@ -457,7 +474,7 @@ await t('非法 keyType 返回 400，不会建立连接', async () => {
 });
 await t('删除主机公钥记录后，缓存连接立即失效', async () => {
   assert.equal(cli(['exec', 't-ed', 'true']).code, 0);
-  await api('POST', '/v1/admin/known-hosts/delete', { json: { host: '127.0.0.1', port: 2222, keyType: 'ssh-ed25519' } });
+  await api('POST', '/v1/admin/known-hosts/delete', { json: { host: '127.0.0.1', port: 2222, keyType: 'ssh-rsa' } });
   const r = await api('POST', '/v1/exec', { token: client.token, json: { connection: 't-ed', command: 'true' } });
   assert.equal(r.status, 412);
   assert.equal(cli(['trust-host', '--fingerprint', hostFp, 't-ed']).code, 0);
@@ -1942,7 +1959,7 @@ try {
     const r = await testConn('t-pw');
     assert.equal(r.status, 200, JSON.stringify(r.data));
     assert.equal(r.data.hostCa, 'e2e-ca');
-    assert.equal(r.data.fingerprint, hostFp, '指纹是证书里那把公钥的');
+    assert.equal(r.data.fingerprint, edFp, '指纹是证书里那把公钥的');
     assert.equal((await api('GET', '/v1/admin/known-hosts')).data.filter((k) => k.host === '127.0.0.1' && k.port === 2222).length, 0, '不会自动登记');
     const ex = remoteExec('t-pw', 'echo via-cert');
     assert.equal(ex.stdout, 'via-cert\n');
@@ -1953,7 +1970,7 @@ try {
     let r = await testConn('t-pw');
     assert.equal(r.status, 412);
     assert.match(r.data.error, /主机证书没通过校验（证书已经过期/);
-    assert.equal(r.data.fingerprint, hostFp);
+    assert.equal(r.data.fingerprint, edFp);
     await installHostCert('other.e2e.test');
     r = await testConn('t-pw');
     assert.equal(r.status, 412);
@@ -2005,7 +2022,8 @@ try {
     assert.match(ex.data.stdout, /^nopw\n/);
     // sshd 日志里能看到证书的 Key ID 和 CA 指纹
     const logs = spawnSync('docker', ['logs', '--tail', '200', SSHD], { encoding: 'utf8' });
-    assert.match(logs.stdout + logs.stderr, /Accepted publickey for nopw .*ID cf-ssh-gateway t-cert \(serial \d+\) CA ED25519 /);
+    // 临时密钥是 P-384：证书类型是 ECDSA-CERT
+    assert.match(logs.stdout + logs.stderr, /Accepted publickey for nopw .*ssh2: ECDSA-CERT .*ID cf-ssh-gateway t-cert \(serial \d+\) CA ED25519 /);
     const a = (await api('GET', '/v1/admin/audit?action=conn.update&connection=t-cert&limit=1')).data[0];
     assert.match(a.detail, /签发短期证书登录/);
   });
@@ -2038,6 +2056,30 @@ try {
   // 还原：127.0.0.1:2222 登记着测试 sshd 的指纹
   await unpin();
   assert.equal(cli(['trust-host', '--fingerprint', hostFp, 't-pw']).code, 0);
+}
+
+console.log('\n密钥交换回退');
+// 运行时改测试 sshd 的 KexAlgorithms，模拟不支持后量子的老服务器，测完还原
+try {
+  await t('服务器不支持后量子时退到 P-384，不用 X25519', async () => {
+    dockerSh("printf 'KexAlgorithms curve25519-sha256,ecdh-sha2-nistp384\\n' > /etc/ssh/sshd_config.d/cfssh-kex.conf");
+    await reloadSshd();
+    const r = await testConn('t-pw');
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.kex, 'ecdh-sha2-nistp384');
+    const pr = await api('POST', '/v1/admin/probe', { json: { connection: 't-pw' } });
+    assert.equal(pr.data.kex, 'ecdh-sha2-nistp384');
+  });
+  await t('只剩 X25519 的服务器照样能连（兜底兼容）', async () => {
+    dockerSh("printf 'KexAlgorithms curve25519-sha256\\n' > /etc/ssh/sshd_config.d/cfssh-kex.conf");
+    await reloadSshd();
+    const r = await testConn('t-pw');
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.kex, 'curve25519-sha256');
+  });
+} finally {
+  dockerSh('rm -f /etc/ssh/sshd_config.d/cfssh-kex.conf');
+  await reloadSshd();
 }
 
 console.log('\n多语言');

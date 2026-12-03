@@ -76,10 +76,11 @@ function bodiesZh(origin) {
       h('p', { class: 'help-warn' }, '能在这台机器跑命令的人（含令牌）都可能截获保存的提权密码，优先配免密 sudo。'),
     ],
     fingerprint: [
-      p('网关只连已登记公钥或由主机 CA 证书担保的机器。首次连接前先在目标机核对指纹：'),
-      code('ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub'),
+      p('网关只连已登记公钥或由主机 CA 证书担保的机器。首次连接前先在目标机核对指纹（优先用 RSA 主机公钥，报出别的类型时换成对应文件）：'),
+      code('ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub'),
       p('报「指纹不一致」先别覆盖，可能是中间人或系统重装；确认重装后去', link('#/known-hosts', '指纹'), '页删旧记录再重新核对。'),
       p('机器多时可在', link('#/known-hosts', '指纹'), '页登记主机 CA 公钥和主机名通配规则，未登记指纹的主机出示有效证书即可直连；已登记指纹的主机仍只按指纹比对。'),
+      p('密钥交换优先使用后量子 ML-KEM-768 + X25519（需服务器 OpenSSH 9.9+），不支持时退到 P-384。Ed25519、P-256 等 256 位椭圆曲线标为「不推荐」，已登记的可重新探测，登记 RSA 或 P-384 公钥后再删旧记录。'),
     ],
     policy: [
       p('机器和令牌均可配正则白名单 / 黑名单（每行一条 JS 正则），两边同时通过才执行。'),
@@ -98,7 +99,7 @@ function bodiesZh(origin) {
     ],
     keys: [
       ul(
-        '默认生成 Ed25519，老系统可选 ECDSA P-256 或 RSA 3072；导入支持 OpenSSH / PEM 私钥，加密保存不再显示。',
+        '默认生成 ECDSA P-384，也可选 RSA 3072 / 4096；Ed25519、P-256 只留给不认别的算法的老服务器。导入支持 OpenSSH / PEM 私钥，加密保存不再显示。',
         ['「安装到机器」用现有凭据写入 ', c('~/.ssh/authorized_keys'), '，并用新密钥验登通过后才切换认证方式。'],
       ),
     ],
@@ -205,10 +206,11 @@ function bodiesEn(origin) {
       h('p', { class: 'help-warn' }, 'Anyone who can run commands on this machine (including tokens) can capture a saved privilege password. Prefer passwordless sudo.'),
     ],
     fingerprint: [
-      p('The gateway connects only to hosts with a registered fingerprint or a valid host CA certificate. Verify the fingerprint on the server first:'),
-      code('ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub'),
+      p('The gateway connects only to hosts with a registered fingerprint or a valid host CA certificate. Verify the fingerprint on the server first (the RSA host key is preferred; if another type is reported, use its file instead):'),
+      code('ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub'),
       p('Never overwrite a mismatched fingerprint blindly; if a server was genuinely reinstalled, remove the old entry on ', link('#/known-hosts', 'Fingerprints'), ' and verify again.'),
       p('For larger fleets, register a host CA public key and hostname patterns on ', link('#/known-hosts', 'Fingerprints'), '; unregistered hosts presenting a valid cert connect directly, while registered fingerprints still take precedence.'),
+      p('Key exchange prefers post-quantum ML-KEM-768 + X25519 (the server needs OpenSSH 9.9+) and falls back to P-384. 256-bit elliptic curves such as Ed25519 and P-256 are marked "Not recommended": probe the host again, trust its RSA or P-384 key, then delete the old entry.'),
     ],
     policy: [
       p('Both machines and tokens support regex allowlists and denylists (one JavaScript regex per line); both sides must allow a command.'),
@@ -227,7 +229,7 @@ function bodiesEn(origin) {
     ],
     keys: [
       ul(
-        'Generates Ed25519 by default (ECDSA P-256 / RSA 3072 for older servers); imports OpenSSH and PEM keys encrypted at rest.',
+        'Generates ECDSA P-384 by default (RSA 3072 / 4096 also available; Ed25519 and P-256 only for old servers that accept nothing else); imports OpenSSH and PEM keys encrypted at rest.',
         ['"Install to machine" appends the public key to ', c('~/.ssh/authorized_keys'), ' using existing credentials and switches auth only after verifying sign-in with the new key.'],
       ),
     ],

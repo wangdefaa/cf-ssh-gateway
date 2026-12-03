@@ -24,6 +24,45 @@ export function hostCaFor(host, cas) {
   );
 }
 
+// 256 位椭圆曲线（Ed25519、P-256）：2026 年 12 月 NSA 的建议不再认可，网关协商时排在最后（见 src/hostkey.ts）
+const WEAK_KEY_TYPES = [
+  'ssh-ed25519',
+  'ecdsa-sha2-nistp256',
+  'ssh-ed25519-cert-v01@openssh.com',
+  'ecdsa-sha2-nistp256-cert-v01@openssh.com',
+];
+
+export function isWeakKeyType(keyType) {
+  return WEAK_KEY_TYPES.includes(String(keyType || ''));
+}
+
+/** 256 位曲线的公钥旁边挂一个「不推荐」，悬停说明怎么换；别的类型返回 null */
+export function weakKeyBadge(keyType, tip) {
+  if (!isWeakKeyType(keyType)) return null;
+  return h('span', { class: 'badge badge-warning', dataset: { tip } }, t('不推荐'));
+}
+
+/** 和 src/algorithms.ts 的 PQ_KEX 一致 */
+export function isPqKex(kex) {
+  return kex === 'mlkem768x25519-sha256';
+}
+
+/** 密钥交换算法：后量子的带一个标记，不是的说明怎么启用 */
+export function kexInfo(kex) {
+  return h(
+    'span',
+    { class: 'kex-info' },
+    h('code', { class: 'mono-inline' }, kex),
+    isPqKex(kex)
+      ? h('span', { class: 'badge badge-success' }, t('后量子'))
+      : h(
+          'span',
+          { class: 'badge badge-warning', dataset: { tip: t('服务器升级到 OpenSSH 9.9+ 后会自动改用后量子密钥交换') } },
+          t('非后量子'),
+        ),
+  );
+}
+
 export function sshKeygenCommand(keyType) {
   const t = String(keyType || '').toLowerCase();
   if (t.includes('ed25519')) return 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub';
@@ -120,7 +159,12 @@ export function renderProbePanel(probe, { connection, onTrusted, onNavigateKnown
       h('dt', null, t('地址')),
       h('dd', { class: 'mono' }, `${probe.host}:${probe.port}`),
       h('dt', null, t('类型')),
-      h('dd', { class: 'mono' }, probe.keyType),
+      h(
+        'dd',
+        { class: 'tag-list' },
+        h('span', { class: 'mono' }, probe.keyType),
+        weakKeyBadge(probe.keyType, t('256 位椭圆曲线，安全性可能已被削弱；仅在服务器没有 RSA 或 P-384 主机公钥时使用')),
+      ),
       h('dt', null, t('公钥指纹')),
       h(
         'dd',
@@ -128,6 +172,8 @@ export function renderProbePanel(probe, { connection, onTrusted, onNavigateKnown
         h('code', { class: 'mono break-all' }, probe.fingerprint),
         copyButton(probe.fingerprint, t('复制指纹'), t('已复制指纹')),
       ),
+      probe.kex ? h('dt', null, t('密钥交换')) : null,
+      probe.kex ? h('dd', null, kexInfo(probe.kex)) : null,
     ),
     status !== 'match'
       ? h(

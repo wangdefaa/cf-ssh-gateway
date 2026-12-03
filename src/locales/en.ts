@@ -570,7 +570,8 @@ const en: Record<string, string> = {
   '公钥的 base64 不对': 'Invalid base64 in the public key',
   公钥的类型和内容对不上: 'The public key type does not match its content',
   '这种密钥不能当用户 CA: {0}': 'This key type cannot be a user CA: {0}',
-  '只签 ssh-ed25519 的用户公钥': 'Only ssh-ed25519 user keys are signed',
+  '不签这种用户公钥: {0}': 'Cannot sign a user certificate for this key type: {0}',
+  用户公钥格式不对: 'Malformed user public key',
 };
 
 export default en;

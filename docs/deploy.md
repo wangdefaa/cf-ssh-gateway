@@ -167,9 +167,9 @@ git pull && npm install && npm run deploy
 
 ```bash
 # -n 填机器在网关里的 host，多个用逗号隔开
-ssh-keygen -s host_ca -h -I web-1 -n web-1.example.com,10.0.0.5 -V +52w ssh_host_ed25519_key.pub
-# 把生成的 ssh_host_ed25519_key-cert.pub 放进目标机 /etc/ssh/，在 sshd_config 加一行并重载 sshd：
-HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub
+ssh-keygen -s host_ca -h -I web-1 -n web-1.example.com,10.0.0.5 -V +52w ssh_host_rsa_key.pub
+# 把生成的 ssh_host_rsa_key-cert.pub 放进目标机 /etc/ssh/，在 sshd_config 加一行并重载 sshd：
+HostCertificate /etc/ssh/ssh_host_rsa_key-cert.pub
 ```
 
 **用户证书**：在「密钥」页生成一把专用密钥当用户 CA（不要和直接登录密钥混用），把它的公钥放进目标机文件（如 `/etc/ssh/cfssh_user_ca.pub`），在 `sshd_config` 加 `TrustedUserCAKeys /etc/ssh/cfssh_user_ca.pub` 并重载 sshd。机器认证选这把密钥，登录方式选「签发短期证书」。之后每次建连接，网关都会签一张 5 分钟有效、仅含该机器用户名的证书。

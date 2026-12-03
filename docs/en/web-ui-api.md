@@ -113,7 +113,7 @@ Returns `{"ok": true}`, or 409 `{"error", "usedBy": ["db-1"]}` if used as a jump
 
 ### `POST /v1/admin/test`
 
-Body `{"connection": "web-1", "sysinfo"?: true}`. Handshakes and authenticates only, returning `{"ok": true, "latencyMs": 312, "keyType": "ssh-ed25519", "fingerprint": "SHA256:..."}`. Adds `hostCa` when authenticated via host CA certificate; adds `hop` (`null` for target itself), `host`, `port` on 412/409 through jumps (omitted for out-of-scope jumps on scoped tokens). `sysinfo: true` reads and persists OS/arch (see [security.md](security.md#reading-system-info)) and adds `sysinfo` to the response. Saving a new machine or changing its address/jumps also triggers a background sysinfo read.
+Body `{"connection": "web-1", "sysinfo"?: true}`. Handshakes and authenticates only, returning `{"ok": true, "latencyMs": 312, "keyType": "ssh-rsa", "fingerprint": "SHA256:...", "kex": "mlkem768x25519-sha256"}`, where `kex` is the negotiated key exchange. Adds `hostCa` when authenticated via host CA certificate; adds `hop` (`null` for target itself), `host`, `port` on 412/409 through jumps (omitted for out-of-scope jumps on scoped tokens). `sysinfo: true` reads and persists OS/arch (see [security.md](security.md#reading-system-info)) and adds `sysinfo` to the response. Saving a new machine or changing its address/jumps also triggers a background sysinfo read.
 
 ### `POST /v1/admin/test-draft`
 
@@ -172,7 +172,7 @@ Server → Client (binary frames are UTF-8 terminal output; text JSON below):
 **Host keys**
 
 - `GET /v1/admin/known-hosts`: returns `[{host, port, key_type, fingerprint, added_at, added_by}]`.
-- `POST /v1/admin/probe`: `{"connection", "keyTypes"?}`, handshakes without credentials, returns `{"ok": true, "host", "port", "keyType", "fingerprint", "registered": "match"|"none"|"mismatch"}` (untrusted jump returns 412 + `hop`).
+- `POST /v1/admin/probe`: `{"connection", "keyTypes"?}`, handshakes without credentials, returns `{"ok": true, "host", "port", "keyType", "fingerprint", "kex", "registered": "match"|"none"|"mismatch"}` (untrusted jump returns 412 + `hop`). Without `keyTypes` it negotiates in the order RSA, P-384, P-521, Ed25519, P-256.
 - `POST /v1/trust-host`: `{"connection", "fingerprint", "keyType"?}` → `{"ok": true, "result": "added"|"exists", "keyType", "fingerprint"}`; never overwrites (409 on mismatch).
 - `POST /v1/admin/known-hosts/delete`: `{"host", "port"?, "keyType"?}` (`port` defaults to 22; omit `keyType` to delete all for host) → `{"ok": true, "deleted": 1}`.
 
@@ -186,7 +186,7 @@ Server → Client (binary frames are UTF-8 terminal output; text JSON below):
 
 - `GET /v1/admin/keys`: returns `[{id, name, keyType, fingerprint, publicKey, comment, encrypted, createdAt, createdBy, usedBy}]` (never private keys or passphrases).
 - `POST /v1/admin/keys`: returns 201 key object (409 duplicate name, 400 parse failure):
-  - Generate: `{"name", "generate": true, "algorithm"?, "comment"?}` (`ed25519` default, plus `ecdsa-p256/384/521`, `rsa-2048/3072/4096`).
+  - Generate: `{"name", "generate": true, "algorithm"?, "comment"?}` (`ecdsa-p384` default, plus `ed25519`, `ecdsa-p256/384/521`, `rsa-2048/3072/4096`).
   - Import: `{"name", "privateKey", "passphrase"?, "comment"?}`.
 - `DELETE /v1/admin/keys/:id`: returns `{"ok": true}` or 409 `{"error", "usedBy"}` if referenced.
 - `POST /v1/admin/keys/:id/install`: `{"connection", "switchAuth"?}` appends the public key to `~/.ssh/authorized_keys` using current credentials, verifies login with the new key, and switches auth when `switchAuth` is true (default), returning `{"ok": true, "installed": "added"|"exists", "verified": true, "switched": true}` (502 without switching if verification fails).

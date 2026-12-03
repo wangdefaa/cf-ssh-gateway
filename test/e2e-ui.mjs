@@ -135,7 +135,8 @@ async function ticketFor(connection) {
 
 // ---------- 准备 ----------
 const base = { host: '127.0.0.1', port: 2222, username: 'tester' };
-const hostFp = execFileSync('docker', ['exec', SSHD, 'ssh-keygen', '-lf', '/etc/ssh/ssh_host_ed25519_key.pub'], { encoding: 'utf8' }).split(' ')[1];
+// 网关优先协商 RSA 主机公钥（256 位曲线排在后面），没指定类型时登记的是 RSA 那把
+const hostFp = execFileSync('docker', ['exec', SSHD, 'ssh-keygen', '-lf', '/etc/ssh/ssh_host_rsa_key.pub'], { encoding: 'utf8' }).split(' ')[1];
 const C = {
   pw: `ui-pw-${RUN}`,
   pw2: `ui-pw2-${RUN}`,
@@ -159,7 +160,7 @@ for (const [name, body] of [
 }
 await api('POST', '/v1/admin/known-hosts/delete', { json: { host: 'localhost', port: 2222 } });
 {
-  const p = await api('POST', '/v1/admin/probe', { json: { connection: C.pw, keyTypes: ['ssh-ed25519'] } });
+  const p = await api('POST', '/v1/admin/probe', { json: { connection: C.pw, keyTypes: ['ssh-rsa'] } });
   ok(p);
   if (p.data.registered === 'none') ok(await api('POST', '/v1/trust-host', { json: { connection: C.pw, fingerprint: hostFp } }));
   else assert.equal(p.data.registered, 'match', '127.0.0.1:2222 的登记记录与测试 sshd 不一致');
@@ -261,18 +262,19 @@ let imp;
 await t('API token 不能访问密钥库（403）', async () => {
   assert.equal((await api('GET', '/v1/admin/keys', { token: client.token })).status, 403);
 });
-await t('生成 ed25519：公钥格式正确，指纹与 ssh-keygen 一致', async () => {
+await t('默认生成 P-384：公钥格式正确，指纹与 ssh-keygen 一致', async () => {
   const r = await api('POST', '/v1/admin/keys', { json: { name: `gen-${RUN}`, generate: true, comment: `cfssh-e2e-${RUN}` } });
   ok(r, 201);
   gen = r.data;
-  assert.equal(gen.keyType, 'ssh-ed25519');
-  assert.match(gen.publicKey, new RegExp(`^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/=]+ cfssh-e2e-${RUN}$`));
+  assert.equal(gen.keyType, 'ecdsa-sha2-nistp384');
+  assert.match(gen.publicKey, new RegExp(`^ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQ[A-Za-z0-9+/=]+ cfssh-e2e-${RUN}$`));
   assert.equal(sshFp(gen.publicKey), gen.fingerprint);
   assert.equal(gen.encrypted, false);
   assert.deepEqual(gen.usedBy, []);
 });
-await t('生成 ECDSA / RSA：类型和指纹正确，装到机器后能用这把密钥登录', async () => {
+await t('生成 Ed25519 / ECDSA / RSA：类型和指纹正确，装到机器后能用这把密钥登录', async () => {
   const want = {
+    ed25519: 'ssh-ed25519',
     'ecdsa-p256': 'ecdsa-sha2-nistp256',
     'ecdsa-p384': 'ecdsa-sha2-nistp384',
     'ecdsa-p521': 'ecdsa-sha2-nistp521',
@@ -430,8 +432,9 @@ console.log('\n测试连接');
 await t('测试连接成功，返回延迟和主机公钥', async () => {
   const r = await api('POST', '/v1/admin/test', { json: { connection: C.pw2 } });
   ok(r);
-  assert.equal(r.data.keyType, 'ssh-ed25519');
+  assert.equal(r.data.keyType, 'ssh-rsa');
   assert.equal(r.data.fingerprint, hostFp);
+  assert.equal(r.data.kex, 'mlkem768x25519-sha256');
   assert.ok(Number.isInteger(r.data.latencyMs));
 });
 await t('测试连接：密码错误 502，主机未登记 412', async () => {

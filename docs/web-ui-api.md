@@ -113,7 +113,7 @@
 
 ### `POST /v1/admin/test`
 
-请求 `{"connection": "web-1", "sysinfo"?: true}`，只握手和认证，返 `{"ok": true, "latencyMs": 312, "keyType": "ssh-ed25519", "fingerprint": "SHA256:..."}`。凭主机 CA 证书通过时附 `hostCa`；经跳板遇 412 / 409 附 `hop`（目标机自身为 `null`）、`host`、`port`（受限令牌遇范围外跳板不返回）。`sysinfo: true` 时顺带读系统和架构并写库（见 [security.md](security.md#读取系统信息)），结果附 `sysinfo`。保存机器（新建或改地址/跳板）后网关也会在后台读一次。
+请求 `{"connection": "web-1", "sysinfo"?: true}`，只握手和认证，返 `{"ok": true, "latencyMs": 312, "keyType": "ssh-rsa", "fingerprint": "SHA256:...", "kex": "mlkem768x25519-sha256"}`，`kex` 是协商出的密钥交换算法。凭主机 CA 证书通过时附 `hostCa`；经跳板遇 412 / 409 附 `hop`（目标机自身为 `null`）、`host`、`port`（受限令牌遇范围外跳板不返回）。`sysinfo: true` 时顺带读系统和架构并写库（见 [security.md](security.md#读取系统信息)），结果附 `sysinfo`。保存机器（新建或改地址/跳板）后网关也会在后台读一次。
 
 ### `POST /v1/admin/test-draft`
 
@@ -172,7 +172,7 @@
 **主机公钥**
 
 - `GET /v1/admin/known-hosts`：返 `[{host, port, key_type, fingerprint, added_at, added_by}]`。
-- `POST /v1/admin/probe`：`{"connection", "keyTypes"?}`，只握手不发凭据，返 `{"ok": true, "host", "port", "keyType", "fingerprint", "registered": "match"|"none"|"mismatch"}`（前置跳板缺指纹返 412 + `hop`）。
+- `POST /v1/admin/probe`：`{"connection", "keyTypes"?}`，只握手不发凭据，返 `{"ok": true, "host", "port", "keyType", "fingerprint", "kex", "registered": "match"|"none"|"mismatch"}`（前置跳板缺指纹返 412 + `hop`）。不给 `keyTypes` 时按 RSA、P-384、P-521、Ed25519、P-256 的顺序协商。
 - `POST /v1/trust-host`：`{"connection", "fingerprint", "keyType"?}`，返 `{"ok": true, "result": "added"|"exists", "keyType", "fingerprint"}`，不覆盖已有记录（不一致 409）。
 - `POST /v1/admin/known-hosts/delete`：`{"host", "port"?, "keyType"?}`（`port` 默认 22，省 `keyType` 删该主机全部），返 `{"ok": true, "deleted": 1}`。
 
@@ -186,7 +186,7 @@
 
 - `GET /v1/admin/keys`：返 `[{id, name, keyType, fingerprint, publicKey, comment, encrypted, createdAt, createdBy, usedBy}]`，不含私钥或口令。
 - `POST /v1/admin/keys`：返 201 密钥对象（重名 409，解析失败 400），二选一：
-  - 生成：`{"name", "generate": true, "algorithm"?, "comment"?}`，`algorithm` 默认 `ed25519`，支持 `ecdsa-p256/384/521`、`rsa-2048/3072/4096`。
+  - 生成：`{"name", "generate": true, "algorithm"?, "comment"?}`，`algorithm` 默认 `ecdsa-p384`，支持 `ed25519`、`ecdsa-p256/384/521`、`rsa-2048/3072/4096`。
   - 导入：`{"name", "privateKey", "passphrase"?, "comment"?}`。
 - `DELETE /v1/admin/keys/:id`：返 `{"ok": true}`；被引用返 409 `{"error", "usedBy"}`。
 - `POST /v1/admin/keys/:id/install`：`{"connection", "switchAuth"?}`，用现有凭据把公钥写入 `~/.ssh/authorized_keys` 并用新密钥验登，`switchAuth` 默认 `true` 时切认证方式，返 `{"ok": true, "installed": "added"|"exists", "verified": true, "switched": true}`；写入成功但验登失败返 502 且不切换。
