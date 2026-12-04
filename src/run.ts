@@ -76,24 +76,33 @@ export function runRejects(
 
 export interface RunCounts {
   steps: number;
+  /** 网关层面的失败：连不上、认证或指纹不对、超时、异常断开、网关出错等（不含被拒绝，也不含非零退出码） */
   failed: number;
   denied: number;
+  /** 命令跑完了、但退出码不是 0（或被信号终止）的步数，不算失败 */
+  nonzero: number;
 }
 
 /**
- * 结束时写回任务记录的结果：步数、失败（不含被拒绝）、被拒绝，自动结束的在后面标 idle / expired。
- * 结果筛选按这个分成功和失败（见 overview.ts 的 OUTCOME_FAILED）
+ * 结束时写回任务记录的结果：步数、失败（不含被拒绝）、被拒绝、非零退出，自动结束的在后面标 idle / expired。
+ * 结果筛选按这个分成功和失败（见 overview.ts 的 OUTCOME_FAILED），非零退出不影响
  */
 export function runOutcome(c: RunCounts, reason: RunEndReason): string {
-  const base = `steps=${c.steps} failed=${c.failed} denied=${c.denied}`;
+  const base = `steps=${c.steps} failed=${c.failed} denied=${c.denied} nonzero=${c.nonzero}`;
   return reason === 'end' ? base : `${base} ${reason}`;
 }
 
-/** 解析 runOutcome 写下的结果；不是这个格式返回 null */
+/** 解析 runOutcome 写下的结果；不是这个格式返回 null。早先的汇总没有 nonzero，按 0 算（那时非零退出记在 failed 里） */
 export function parseRunOutcome(s: unknown): (RunCounts & { reason: RunEndReason }) | null {
-  const m = typeof s === 'string' ? s.match(/^steps=(\d+) failed=(\d+) denied=(\d+)(?: (idle|expired))?$/) : null;
+  const m = typeof s === 'string' ? s.match(/^steps=(\d+) failed=(\d+) denied=(\d+)(?: nonzero=(\d+))?(?: (idle|expired))?$/) : null;
   if (!m) return null;
-  return { steps: Number(m[1]), failed: Number(m[2]), denied: Number(m[3]), reason: (m[4] as RunEndReason) || 'end' };
+  return {
+    steps: Number(m[1]),
+    failed: Number(m[2]),
+    denied: Number(m[3]),
+    nonzero: Number(m[4] ?? 0),
+    reason: (m[5] as RunEndReason) || 'end',
+  };
 }
 
 /**

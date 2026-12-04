@@ -9,6 +9,7 @@ import {
   AUDIT_TS_SLACK,
   DAY_MS,
   HOUR_MS,
+  OUTCOME_NONZERO_EXIT,
   OUTCOME_SQL,
   TOKEN_EXPIRING_SOON_MS,
   baseActor,
@@ -181,9 +182,11 @@ t('成功、失败、进行中的分类和 OUTCOME_SQL 逐条相等', () => {
     { action: 'shell', outcome: 'exit=130 in=10 out=20 cmds=1' }, // 终端 Ctrl-C 退出不算失败
     { action: 'shell', outcome: 'closed by admin in=1 out=2 cmds=0' },
     { action: 'audit.export', outcome: 'rows=50' },
-    // 失败类
+    // 命令跑完了，退出码不是 0 也不算失败
     { action: 'exec', outcome: 'exit=1' },
     { action: 'exec', outcome: 'exit=127 truncated' },
+    { action: 'exec', outcome: 'exit=null' },
+    // 失败类
     { action: 'exec', outcome: 'timeout' },
     { action: 'exec', outcome: 'abnormal' },
     { action: 'exec', outcome: 'error 403: 命令命中黑名单，拒绝执行' },
@@ -207,8 +210,8 @@ t('成功、失败、进行中的分类和 OUTCOME_SQL 逐条相等', () => {
   const expFail = direct(OUTCOME_SQL.failure);
   const expRun = direct(OUTCOME_SQL.running);
 
-  assert.equal(expOk, 11);
-  assert.equal(expFail, 8);
+  assert.equal(expOk, 14);
+  assert.equal(expFail, 6);
   assert.equal(expRun, 2);
 
   // 用 overview.ts 的 windowStatsSql 汇总
@@ -259,15 +262,15 @@ t('任务：数里面的步骤不数任务本身；步骤按自己的时间算�
   const now = Date.UTC(2026, 11, 2, 10, 15, 0);
   const w = rangeWindow('24h', now);
 
-  // 窗口里开的任务：三步，一步失败，一步被拒绝
+  // 窗口里开的任务：三步，一步失败（超时），一步被拒绝
   const runId = insertAudit(db, { ts: now - 60_000, actor: 'cli', action: 'run', connection: 'web-1', detail: '升级', outcome: 'started' });
   insertAudit(db, { ts: now - 50_000, actor: 'cli', action: 'exec', connection: 'web-1', outcome: 'exit=0', parentId: runId });
-  insertAudit(db, { ts: now - 40_000, actor: 'cli', action: 'exec', connection: 'web-1', outcome: 'exit=2', parentId: runId });
+  insertAudit(db, { ts: now - 40_000, actor: 'cli', action: 'exec', connection: 'web-1', outcome: 'timeout', parentId: runId });
   insertAudit(db, { ts: now - 30_000, actor: 'cli', action: 'read-file', connection: 'web-1', outcome: 'error 403: 命令未命中白名单，拒绝执行', parentId: runId });
   // 窗口开始前 2 小时开的任务：一步在窗口前（不算），一步在窗口里（算）
   const early = insertAudit(db, { ts: w.from - 2 * HOUR_MS, actor: 'cli', action: 'run', connection: 'db-1', outcome: 'steps=2 failed=0 denied=0' });
   insertAudit(db, { ts: w.from - HOUR_MS, actor: 'cli', action: 'exec', connection: 'db-1', outcome: 'exit=0', parentId: early });
-  const inWin = insertAudit(db, { ts: w.from + HOUR_MS, actor: 'cli', action: 'exec', connection: 'db-1', outcome: 'exit=1', parentId: early });
+  const inWin = insertAudit(db, { ts: w.from + HOUR_MS, actor: 'cli', action: 'exec', connection: 'db-1', outcome: 'error 502: 连接失败', parentId: early });
   // 普通的顶层记录照常算
   insertAudit(db, { ts: now - 20_000, actor: 'admin', action: 'conn.update', connection: 'web-1', outcome: 'ok' });
 
@@ -308,6 +311,11 @@ t('任务的结果分类：结束后有失败或被拒绝的步骤算失败，�
     ['steps=12 failed=10 denied=0', 'failure'],
     ['steps=3 failed=0 denied=2 expired', 'failure'],
     ['steps=0 failed=0 denied=0', 'success'],
+    // 非零退出不算失败
+    ['steps=4 failed=0 denied=0 nonzero=2', 'success'],
+    ['steps=4 failed=0 denied=0 nonzero=2 idle', 'success'],
+    ['steps=4 failed=1 denied=0 nonzero=2', 'failure'],
+    ['steps=3 failed=0 denied=2 nonzero=1 expired', 'failure'],
     ['started', 'running'],
   ];
   rows.forEach(([outcome], i) => insertAudit(db, { ts: now - i * 1000, action: 'run', outcome }));
@@ -316,6 +324,30 @@ t('任务的结果分类：结束后有失败或被拒绝的步骤算失败，�
       .filter(([, cond]) => db.prepare(`SELECT COUNT(*) AS n FROM audit WHERE outcome = ? AND ${cond}`).get(outcome).n > 0)
       .map(([k]) => k);
   for (const [outcome, want] of rows) assert.deepEqual(cls(outcome), [want], outcome);
+  db.close();
+});
+
+t('非零退出：命令跑完、退出码不是 0 的才算，exit=0 和网关层面的失败都不算', () => {
+  const db = makeDb();
+  const rows = [
+    ['exit=1', true],
+    ['exit=2', true],
+    ['exit=127 truncated', true],
+    ['exit=null', true],
+    ['exit=KILL', true],
+    ['exit=0', false],
+    ['exit=0 truncated', false],
+    ['timeout', false],
+    ['abnormal', false],
+    ['error 403: 命令命中黑名单，拒绝执行', false],
+    ['error 502: 连接失败', false],
+    ['started', false],
+  ];
+  rows.forEach(([outcome], i) => insertAudit(db, { ts: 1000 + i, action: 'exec', outcome }));
+  for (const [outcome, want] of rows) {
+    const n = db.prepare(`SELECT COUNT(*) AS n FROM audit WHERE outcome = ? AND ${OUTCOME_NONZERO_EXIT}`).get(outcome).n;
+    assert.equal(n > 0, want, outcome);
+  }
   db.close();
 });
 
@@ -331,7 +363,7 @@ t('24h 正好 24 格，7d 正好 7 格；早于 from 和晚于窗口结束的记
   // 7d 第一格（早于 24h）
   insertAudit(db, { ts: w7.from + 1000, actor: 'day0', action: 'exec', connection: 'web-1', outcome: 'exit=0' });
   // 24h 第一格起点（正好等于 w24.from）
-  insertAudit(db, { ts: w24.from, actor: 'h0', action: 'exec', connection: 'web-1', outcome: 'exit=1' });
+  insertAudit(db, { ts: w24.from, actor: 'h0', action: 'exec', connection: 'web-1', outcome: 'abnormal' });
   // 24h 最后一格（包含 now）
   insertAudit(db, { ts: now, actor: 'now', action: 'download', connection: 'web-2', outcome: 'started size=10' });
   // 晚于 24h 和 7d 窗口结束的记录（未来时间，范围外）
@@ -364,7 +396,7 @@ t('排行里 a、a/mcp、a(x@y.z)、a(x@y.z)/mcp 合并成同一个身份', () =
   const w = rangeWindow('7d', now);
 
   insertAudit(db, { ts: now - 5000, actor: 'a', action: 'exec', connection: 'm1', outcome: 'exit=0' });
-  insertAudit(db, { ts: now - 4000, actor: 'a/mcp', action: 'exec', connection: 'm1', outcome: 'exit=1' });
+  insertAudit(db, { ts: now - 4000, actor: 'a/mcp', action: 'exec', connection: 'm1', outcome: 'error 412: 主机公钥未登记' });
   insertAudit(db, { ts: now - 3000, actor: 'a(x@y.z)', action: 'download', connection: 'm2', outcome: 'started size=1' });
   insertAudit(db, { ts: now - 2000, actor: 'a(x@y.z)/mcp', action: 'exec', connection: null, outcome: 'timeout' });
   insertAudit(db, { ts: now - 1000, actor: 'b', action: 'exec', connection: 'm2', outcome: 'exit=0' });

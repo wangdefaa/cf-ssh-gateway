@@ -116,12 +116,15 @@ export function withMasks(text) {
 const OUTCOME_INLINE_MAX = 24;
 
 /**
- * 任务的统计：审计列表带着实时数的（row.run），没有就从结束时写下的结果（steps=N failed=N denied=N）里读
+ * 任务的统计：审计列表带着实时数的（row.run），没有就从结束时写下的结果（steps=N failed=N denied=N nonzero=N）里读。
+ * 早先的结果没有 nonzero（那时非零退出算在 failed 里）
  */
 export function runStats(row) {
   if (row && row.run) return row.run;
-  const m = String((row && row.outcome) || '').match(/^steps=(\d+) failed=(\d+) denied=(\d+)/);
-  return m ? { steps: Number(m[1]), failed: Number(m[2]), denied: Number(m[3]) } : { steps: 0, failed: 0, denied: 0 };
+  const m = String((row && row.outcome) || '').match(/^steps=(\d+) failed=(\d+) denied=(\d+)(?: nonzero=(\d+))?/);
+  return m
+    ? { steps: Number(m[1]), failed: Number(m[2]), denied: Number(m[3]), nonzero: Number(m[4] || 0) }
+    : { steps: 0, failed: 0, denied: 0, nonzero: 0 };
 }
 
 /**
@@ -133,11 +136,12 @@ export function runOpened(row) {
   return o === 'started' || /^steps=\d+ /.test(o);
 }
 
-/** 任务的结果：几步，失败、被拒绝几步；还在进行的前面写「进行中」 */
+/** 任务的结果：几步，失败、被拒绝、非零退出几步（非零退出不算失败，不影响颜色）；还在进行的前面写「进行中」 */
 export function runSummary(stats, running) {
   const parts = [t('{n} 步', { n: stats.steps })];
   if (stats.failed) parts.push(t('失败 {n}', { n: stats.failed }));
   if (stats.denied) parts.push(t('被拒绝 {n}', { n: stats.denied }));
+  if (stats.nonzero) parts.push(t('非零退出 {n}', { n: stats.nonzero }));
   if (running) return { text: [t('进行中'), ...parts].join(' · '), tone: 'warn' };
   return { text: parts.join(' · '), tone: stats.failed ? 'err' : stats.denied ? 'warn' : 'ok' };
 }
@@ -164,10 +168,11 @@ export function describeOutcome(row) {
     if (exit && exit[1] !== '0') label = `exit ${exit[1]}`;
     return { text: join(label, dur), tone: failed ? 'err' : '', error: failed ? t('命令审计写入失败') : null };
   }
+  // 命令跑完了：退出码不是 0 也不算失败，和终端一样是中性的 exit N
   m = o.match(/^exit=(\S+)/);
-  if (m) return { text: join(`exit ${m[1]}`, dur), tone: m[1] === '0' ? 'ok' : 'warn' };
+  if (m) return { text: join(`exit ${m[1]}`, dur), tone: m[1] === '0' ? 'ok' : '' };
   if (o === 'ok') return { text: join(t('完成'), dur), tone: 'ok' };
-  // 命令超时、连接异常断开（和非零退出码一样算失败）
+  // 命令超时、连接异常断开：没跑完，算失败
   if (o === 'timeout') return { text: join(t('已超时'), dur), tone: 'warn' };
   if (o === 'abnormal') return { text: join(t('异常关闭'), dur), tone: 'warn' };
   // 后台命令被停掉

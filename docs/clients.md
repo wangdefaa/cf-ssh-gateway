@@ -62,6 +62,8 @@ cfssh exec web-1 "uptime"
 
 共 10 个工具：`ssh_list_connections`、`ssh_exec`（支持 `privilege: "sudo" | "su"`）、`ssh_read_file`、`ssh_write_file`（上限 1 MiB，默认不覆盖；覆盖已有文件时权限照旧）、`ssh_trust_host`，任务工具 `ssh_run_start`、`ssh_run_end`，以及后台命令工具 `ssh_job_start`、`ssh_job_poll`、`ssh_job_stop`。其中 `ssh_exec`、`ssh_job_start`、`ssh_read_file`、`ssh_write_file` 接受可选 `runId`。
 
+命令跑完就算调用成功：`ssh_exec`、`ssh_job_poll` 拿到的退出码不是 0（`grep` 没匹配、`test` 不成立等）也正常返回，`exitCode` 如实给出，由调用方判断；被信号终止时 `exitCode` 为 `null` 并带 `signal`。只有网关没能完成调用时才标 `isError`：连不上、认证失败、主机公钥未登记或不一致、被名单拒绝、令牌过期或次数用完、超时（带上已拿到的输出）、连接异常断开、网关出错。想让非零退出也报错，给 `ssh_exec` 传 `failOnNonZeroExit: true`，只影响这次返回，审计和任务统计照旧。
+
 改已有文件防覆盖别人改动时，`ssh_read_file` 返回末尾附有 `sha256: …`，回写时填进 `ssh_write_file` 的 `expectSha256` 即可（无需再设 `overwrite`）。网关会在写前和替换前各核对一次远端内容，不符返 409 并附当前 sha256，原文件不动。两次核对间远端仍可能变动（SFTP 协议做不到原子比较替换），校验文件上限 8 MiB。
 
 ```bash
@@ -111,7 +113,7 @@ claude.ai 用 OAuth 接入：每个人点 Connect 都要过网关的授权页，
 | `POST /v1/jobs/poll` | `{connection, job, stdoutOffset?, stderrOffset?, waitMs?}` 取输出 → `{job, state, exitCode, signal?, durationMs, stdout, stderr, stdoutOffset, stderrOffset, stdoutTotal, stderrTotal, stdoutSkipped, stderrSkipped, more}` |
 | `POST /v1/jobs/stop` | `{connection, job}` 停掉后台命令 → 同上，多 `stopped`（本次停掉为 `true`，已结束为 `false`） |
 | `POST /v1/runs` | `{connection, purpose?}` 开任务 → 201 `{run, idleTimeoutMs, maxDurationMs, maxSteps}` |
-| `POST /v1/runs/end` | `{run}` 结束任务 → `{run, steps, failed, denied, reason, durationMs}` |
+| `POST /v1/runs/end` | `{run}` 结束任务 → `{run, steps, failed, denied, nonZeroExit, reason, durationMs}` |
 | `POST /v1/trust-host` | `{connection, fingerprint, keyType?}` 登记主机公钥 |
 | `POST /v1/upload/prepare` | `{connection, path, size, mtime, fileId}` → `{offset}` |
 | `PUT /v1/upload?connection&path&size&mtime&fileId&offset&final` | 从 offset 起提交数据块（每块 32 MiB） |
@@ -128,7 +130,7 @@ claude.ai 用 OAuth 接入：每个人点 Connect 都要过网关的授权页，
 
 1. `POST /v1/runs` 开任务，写一条 `action=run` 审计（`purpose` 最多 120 字，合并多余空白），不连机器不计次。机器须存在且在令牌范围内，次数用完的令牌开不了。
 2. 后续步骤带上 `run`。网关校验是同一身份所开（审计身份原样相等，CLI 开的 MCP 不能用）、同一机器、未结束未超时且不满 500 步。校验在计次和写 `started` 之前：身份不符或不存在返 404，其余返 409，记一条失败审计但不扣次数，也不会降级成单独执行。
-3. `POST /v1/runs/end` 结束，写入 `steps`、`failed`、`denied` 汇总和时长。只能结束自己开的，重复调用返回相同汇总。
+3. `POST /v1/runs/end` 结束，写入 `steps`、`failed`、`denied`、`nonZeroExit` 汇总和时长。只能结束自己开的，重复调用返回相同汇总。`failed` 只数网关层面的失败（连接、认证、指纹、超时、异常断开、后台命令被停掉、网关出错），被拒绝的数在 `denied`；命令跑完但退出码非 0 的数在 `nonZeroExit`，不算失败。
 
 任务内每一步仍是独立审计、照常计次和验策略，只是 `parent_id` 指向任务。空闲 15 分钟（按最后一步做完的时间算，无步骤按开始算；有步骤还在跑时不算空闲）或总时长满 4 小时自动结束（`reason` 为 `idle` / `expired`，主动结束为 `end`），汇总在列表查询、同身份同机开新任务或每日定时任务时补写。上传分块不校验任务的空闲时限，最后一块或出错时若归属匹配、任务没过最长时间就挂上，不匹配则单记一条。任务结束后才出结果的步骤（后台命令等）会让汇总重算一遍。
 

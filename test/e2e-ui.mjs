@@ -1275,7 +1275,7 @@ const AX_CMDS = 250;
 d1(
   `INSERT INTO audit (ts, actor, action, connection, detail, outcome) VALUES
      (${AX_T0}, 'ax-cli', 'exec', '${ax}', '=HYPERLINK("http://evil")', 'exit=0'),
-     (${AX_T0 + 1000}, 'ax-cli', 'exec', '${ax}', 'echo "quoted", with comma', 'exit=2'),
+     (${AX_T0 + 1000}, 'ax-cli', 'exec', '${ax}', 'echo "quoted", with comma', 'timeout'),
      (${AX_T0 + 2000}, 'ax-cli/mcp', 'write-file', '${ax}', '/tmp/x (1 bytes)', 'created'),
      (${AX_T0 + 3000}, 'admin', 'shell', '${ax}', '交互式终端 80x24', 'exit=0 in=1 out=1 cmds=${AX_CMDS}'),
      (${AX_T0 + 64_000}, 'admin', 'token.revoke', '${ax}', 'line1
@@ -1618,9 +1618,9 @@ if (!outSettings.archiveBucket) {
 
   await t('审计列表、搜索、结果筛选不受标记影响；子记录查询照常', async () => {
     const failed = (await api('GET', `/v1/admin/audit?limit=5&outcome=failure&q=${M.http}&action=exec`)).data;
-    assert.deepEqual(failed.map((e) => e.id), [httpRow.id], 'exit=7 还是算失败');
+    assert.equal(failed.length, 0, 'exit=7 是命令跑完了，不算失败');
     const success = (await api('GET', `/v1/admin/audit?limit=5&outcome=success&q=${M.http}&action=exec`)).data;
-    assert.equal(success.length, 0);
+    assert.deepEqual(success.map((e) => e.id), [httpRow.id]);
     const off = await execRow(M.off);
     assert.ok((await api('GET', `/v1/admin/audit?limit=5&outcome=success&q=${M.off}&action=exec`)).data.some((e) => e.id === off.id));
     ok(await api('GET', `/v1/admin/audit?parent=${httpRow.id}&limit=10`));
@@ -3163,7 +3163,7 @@ if (CHROME) {
       assert.equal(detail.outs[2], 'Linux');
       assert.deepEqual(detail.tools, [1, 1, 1], '每一步右上角有一个复制按钮');
       assert.deepEqual(detail.res, ['exit 0', 'exit 3', 'exit 0']);
-      assert.deepEqual(detail.tones, ['is-ok', 'is-warn', 'is-ok']);
+      assert.deepEqual(detail.tones, ['is-ok', '', 'is-ok'], '非零退出是中性的，不标成警告或失败');
 
       // 复制出去的是去掉转义序列的纯文字
       await b.js(`window.__copied = []; navigator.clipboard.writeText = async (s) => { window.__copied.push(s); }; document.querySelector('.modal-dialog .aud-term-tools button').click(); true`);
@@ -3197,7 +3197,7 @@ if (CHROME) {
       // 比布局宽度（offsetWidth）：弹窗打开时有缩放动画，getBoundingClientRect 量到的是动画中的大小
       assert.ok(Math.abs(replay.width - detail.width) < 1, `回放 ${replay.width}px，任务详情 ${detail.width}px`);
       const screen = replay.screen.join('\n');
-      for (const want of [`PASS disk ${mark}`, 'WARN swap', '$ echo oops >&2; exit 3', 'oops', 'exit 3', '$ uname -s', 'Linux', '任务结束：3 步 · 失败 1']) {
+      for (const want of [`PASS disk ${mark}`, 'WARN swap', '$ echo oops >&2; exit 3', 'oops', 'exit 3', '$ uname -s', 'Linux', '任务结束：3 步 · 非零退出 1']) {
         assert.ok(screen.includes(want), `回放画面里有「${want}」：\n${screen}`);
       }
       assert.ok(!/\x1b|\[[0-9;]*m|title/.test(screen.replace(/\$ printf .*/, '')), `回放画面里露出了转义序列：\n${screen}`);

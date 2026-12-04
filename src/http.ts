@@ -236,14 +236,23 @@ export async function openRun(
 }
 
 /**
- * 结束任务：按子记录写上步数、失败、被拒绝和时长。只能结束自己开的；已经结束的原样返回汇总。
+ * 结束任务：按子记录写上步数、失败、被拒绝、非零退出和时长。只能结束自己开的；已经结束的原样返回汇总。
+ * failed 只数网关层面的失败；命令跑完但退出码不是 0 的数在 nonZeroExit 里
  * 过了自动结束时间才来结束的，按到期原因记（idle / expired）
  */
 export async function endRun(
   env: Env,
   actor: Actor,
   id: number,
-): Promise<{ run: number; steps: number; failed: number; denied: number; reason: string; durationMs: number | null }> {
+): Promise<{
+  run: number;
+  steps: number;
+  failed: number;
+  denied: number;
+  nonZeroExit: number;
+  reason: string;
+  durationMs: number | null;
+}> {
   const state = await getRunState(env, id);
   const since = actorSince(actor);
   if (!state || state.action !== 'run' || state.actor !== actor.name || (since !== undefined && state.ts < since)) {
@@ -260,7 +269,15 @@ export async function endRun(
   // 开任务时就被拒绝的那条记录也是 action=run，结果是 error …：它不是一个开起来过的任务
   if (!sum && state.outcome !== 'started') throw new HttpError(404, '任务不存在，或者不是这个身份开的');
   if (!sum) throw new HttpError(500, '任务的结果写不进去');
-  return { run: id, steps: sum.steps, failed: sum.failed, denied: sum.denied, reason: sum.reason, durationMs: row?.duration_ms ?? null };
+  return {
+    run: id,
+    steps: sum.steps,
+    failed: sum.failed,
+    denied: sum.denied,
+    nonZeroExit: sum.nonzero,
+    reason: sum.reason,
+    durationMs: row?.duration_ms ?? null,
+  };
 }
 
 export function fileIdParam(v: unknown): string {

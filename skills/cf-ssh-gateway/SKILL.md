@@ -87,7 +87,7 @@ cfssh download [--recursive] [--json] "<连接名>" <远端路径> <本地路径
 cfssh stop-daemon [连接名]                                          # 关闭网关上的缓存连接；有后台命令在跑的机器不会断开，会单独说明
 cfssh whoami                                                        # 当前令牌的名字、有效期和已用次数
 cfssh run start "<连接名>" "<目的>"                                 # 开一个任务，输出 {"run": 任务 id, ...}
-cfssh run end <任务 id>                                             # 结束任务，输出步数、失败和被拒绝的步数
+cfssh run end <任务 id>                                             # 结束任务，输出步数、失败、被拒绝和非零退出的步数
 cfssh job start [exec 的选项] "<连接名>" "<命令>"                 # 在后台执行，输出 {"job": id, ...}
 cfssh job wait "<连接名>" <job id>                                 # 跟着输出直到结束，退出码同 exec
 cfssh job poll [--wait ms] [--stdout-offset N] [--stderr-offset N] "<连接名>" <job id>   # 取一段输出（JSON）

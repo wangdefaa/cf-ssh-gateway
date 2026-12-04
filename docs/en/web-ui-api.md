@@ -229,7 +229,7 @@ Filters (combinable via AND; invalid returns 400):
 | `q` | Case-insensitive ASCII substring (≤200 chars) on `detail`, `actor`, `connection`, plus terminal commands and task steps (returns their parent row) |
 | `actor` | Exact identity; base name like `laptop` also matches `laptop/mcp` and `laptop(a@b.com)`, while `laptop/mcp` matches MCP only |
 | `action` | Exact match, or prefix match when ending in `.` (e.g. `token.`); includes tasks containing matching steps (≤64 chars, alphanumeric + `. _ -`) |
-| `outcome` | `running` (`started`), `failure` (`error*`, `timeout`, `abnormal`, `stopped`, `missing`, non-zero `exit=N`, `cmd-audit-failed`, tasks with failed/denied steps), `success` (everything else, including any terminal exit code) |
+| `outcome` | `running` (`started`), `failure` (`error*`, `timeout`, `abnormal`, `stopped`, `missing`, `cmd-audit-failed`, tasks with failed/denied steps), `success` (everything else, including any command or terminal exit code: a command that ran to completion is not a failure) |
 
 Only `connection` and `from`/`to` are indexed (to stay within D1's 100k daily write quota); pair keyword or actor searches with a time range or machine on large tables. For live keyword typing without `connection`/`from`/`to`, the UI omits `count=1` and fetches `limit + 1` rows until Enter or the final page.
 
@@ -243,8 +243,8 @@ Only `connection` and `from`/`to` are indexed (to stay within D1's 100k daily wr
     "exec_output": null, "recording": "saved", "command_count": 3,
     "commands": [{ "id": 41, "ts": 1764479010000, "detail": "sudo systemctl restart nginx", "outcome": "cmd" }] },
   { "id": 30, "ts": 1764478000000, "actor": "laptop", "action": "run", "connection": "web-1",
-    "detail": "升级 nginx", "outcome": "steps=2 failed=1 denied=0", "duration_ms": 61000, "parent_id": null,
-    "exec_output": null, "command_count": 2, "run": { "steps": 2, "failed": 1, "denied": 0, "last_ts": 1764478050000 },
+    "detail": "升级 nginx", "outcome": "steps=2 failed=0 denied=0 nonzero=1", "duration_ms": 61000, "parent_id": null,
+    "exec_output": null, "command_count": 2, "run": { "steps": 2, "failed": 0, "denied": 0, "nonzero": 1, "last_ts": 1764478050000 },
     "commands": [
       { "id": 31, "ts": 1764478001000, "action": "exec", "detail": "nginx -t", "outcome": "exit=1", "duration_ms": 80, "exec_output": "saved" },
       { "id": 33, "ts": 1764478050000, "action": "exec", "detail": "apt-get install -y nginx", "outcome": "exit=0", "duration_ms": 9000, "exec_output": "truncated" }
@@ -257,7 +257,7 @@ Extra row fields:
 - `exec_output` (only on `exec`; written async so it appears shortly after completion): `null`, `saved`, `truncated` (over 256 KiB, head/tail only), `empty`, `failed`, `expired` (computed live from retention and prune watermark).
 - `recording` (only on recorded `shell` rows): `recording` (in progress or interrupted by restart), `saved`, `truncated` (over 8 MiB), `failed`, `expired`.
 - `shell` includes up to 200 ascending `commands` and `command_count` (`outcome`: `cmd`, `cmd-screen`, `cmd-keys`, `hidden`).
-- `run` (tasks) has `outcome` `started` while active, or `steps=N failed=N denied=N` (with ` idle`/` expired` suffix if auto-closed; overdue tasks settle on list), plus live `run` counts and up to 200 `commands` (`command_count` includes upload completion entries, `run.steps` excludes them).
+- `run` (tasks) has `outcome` `started` while active, or `steps=N failed=N denied=N nonzero=N` (with ` idle`/` expired` suffix if auto-closed; overdue tasks settle on list). `failed` counts only gateway-level failures (connection, auth, host key, timeout, abnormal close, stopped job, gateway error); denied steps go in `denied`, and commands that finished with a non-zero exit code go in `nonzero` and are not failures. Older summaries have no `nonzero` and counted non-zero exits as `failed`. Each run also has live `run` counts and up to 200 `commands` (`command_count` includes upload completion entries, `run.steps` excludes them).
 
 ### `GET /v1/admin/audit?parent=40&limit=5000&after=0`
 

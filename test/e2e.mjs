@@ -415,10 +415,39 @@ await t('tools/list 有 10 个工具', async () => {
     'ssh_write_file',
   ]);
 });
-await t('ssh_exec / 非零退出标记 isError', async () => {
-  const r = await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'ssh_exec', arguments: { connection: 't-ed', command: 'echo mcp; exit 2' } } });
-  assert.equal(r.data.result.isError, true);
-  assert.equal(JSON.parse(r.data.result.content[0].text).stdout, 'mcp\n');
+await t('ssh_exec：命令跑完不管退出码都不标 isError；failOnNonZeroExit 才标；超时标 isError 并带上已拿到的输出；被信号终止带 signal', async () => {
+  const call = (args) =>
+    mcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'ssh_exec', arguments: { connection: 't-ed', ...args } } });
+  const body = (r) => JSON.parse(r.data.result.content[0].text);
+  for (const [command, exitCode, stdout, stderr] of [
+    ['true', 0, '', ''],
+    ['grep x /dev/null', 1, '', ''],
+    ['echo mcp; echo err >&2; exit 2', 2, 'mcp\n', 'err\n'],
+    ['echo before; ls /cfssh-no-such-path', 2, 'before\n', /cfssh-no-such-path/],
+  ]) {
+    const r = await call({ command });
+    assert.equal(r.data.result.isError, false, `${command} ${JSON.stringify(r.data)}`);
+    const b = body(r);
+    assert.deepEqual([b.exitCode, b.stdout, b.error, b.signal], [exitCode, stdout, undefined, undefined], command);
+    if (stderr instanceof RegExp) assert.match(b.stderr, stderr);
+    else assert.equal(b.stderr, stderr, command);
+  }
+  // 要「命令失败即报错」的调用方：非零退出标 isError，内容照旧
+  const strict = await call({ command: 'echo mcp; exit 2', failOnNonZeroExit: true });
+  assert.equal(strict.data.result.isError, true);
+  assert.deepEqual([body(strict).exitCode, body(strict).stdout], [2, 'mcp\n']);
+  assert.equal((await call({ command: 'true', failOnNonZeroExit: true })).data.result.isError, false);
+  assert.equal((await call({ command: 'true', failOnNonZeroExit: 'yes' })).data.result.isError, true, '参数类型不对报 400');
+  // 被信号终止：没有退出码，正常返回并带 signal
+  const sig = await call({ command: 'echo dying; kill -KILL $$' });
+  assert.equal(sig.data.result.isError, false, JSON.stringify(sig.data));
+  assert.deepEqual([body(sig).exitCode, body(sig).signal, body(sig).stdout], [null, 'SIGKILL', 'dying\n']);
+  // 超时：网关中断了命令，标 isError，已经拿到的输出照样带上
+  const slow = await call({ command: 'echo partial; echo perr >&2; sleep 60', timeoutMs: 1000 });
+  assert.equal(slow.data.result.isError, true);
+  const sb = body(slow);
+  assert.deepEqual([sb.exitCode, sb.stdout, sb.stderr], [null, 'partial\n', 'perr\n']);
+  assert.match(sb.error, /超时/);
 });
 await t('ssh_write_file 不覆盖已有文件，overwrite=true 才覆盖；ssh_read_file 读回', async () => {
   const p = `${REMOTE}/up/mcp.txt`;
@@ -1263,7 +1292,7 @@ const T0 = Date.now() - 2 * 60_000;
 d1(
   `INSERT INTO audit (ts, actor, action, connection, detail, outcome) VALUES
      (${T0}, 'aq-alice-${RUN}', 'exec', '${aq}', 'echo 100%_done', 'exit=0'),
-     (${T0 + 1000}, 'aq-bob-${RUN}', 'exec', '${aq}', 'echo 100xxdone', 'exit=1'),
+     (${T0 + 1000}, 'aq-bob-${RUN}', 'exec', '${aq}', 'echo 100xxdone', 'timeout'),
      (${T0 + 2000}, 'aq-alice-${RUN}', 'token.create', '${aq}', 'back\\slash', 'ok'),
      (${T0 + 3000}, 'aq-alice-${RUN}', 'upload.prepare', '${aq}', '/tmp/a (1 bytes)', 'offset=0'),
      (${T0 + 4000}, 'aq-alice-${RUN}', 'upload', '${aq}', '/tmp/a (1 bytes, chunk@0)', 'error 403: 被拒绝'),
@@ -1297,7 +1326,7 @@ await t('q：匹配 detail、actor；% 和 _ 当普通字符；计数按筛选�
   // 也匹配机器名
   assert.equal((await api('GET', `/v1/admin/audit?limit=100&q=${aq}`)).data.length, 8);
 });
-await t('数完时带 X-Total-Outcomes：按结果分类，被拒绝单列不算失败，终端的非零退出不算失败', async () => {
+await t('数完时带 X-Total-Outcomes：按结果分类，被拒绝单列不算失败，非零退出不算失败', async () => {
   const res = await api('GET', `/v1/admin/audit?connection=${aq}&limit=1&count=1`, { raw: true });
   assert.equal(res.headers.get('X-Total-Count'), '8');
   assert.equal(res.headers.get('X-Total-More'), null);
@@ -1351,12 +1380,12 @@ await t('actor 连同「名字/mcp」「名字(邮箱)」一起算；前缀相�
   r = await q(`${me}/mcp`);
   assert.deepEqual(r.details, ['b']);
 });
-await t('from / to 含两端；outcome 分成功、失败、进行中（终端退出码不算失败）', async () => {
+await t('from / to 含两端；outcome 分成功、失败、进行中（退出码不算失败）', async () => {
   assert.equal((await auditQ(`from=${T0 + 1000}&to=${T0 + 3000}`)).rows.length, 3);
   assert.equal((await auditQ(`from=${T0 + 6000}`)).total, '2');
   assert.equal((await auditQ(`to=${T0}`)).rows.length, 1);
   assert.deepEqual((await auditQ('outcome=running')).details, ['sleep 100']);
-  assert.deepEqual((await auditQ('outcome=failure')).rows.map((x) => x.outcome).sort(), ['error 403: 被拒绝', 'exit=1']);
+  assert.deepEqual((await auditQ('outcome=failure')).rows.map((x) => x.outcome).sort(), ['error 403: 被拒绝', 'timeout']);
   assert.equal((await auditQ('outcome=success')).total, '5');
 });
 await t('筛选参数校验：q 超长、action 非法、from 晚于 to、outcome 不认识、after 不带 parent 都是 400', async () => {
@@ -1457,7 +1486,11 @@ await t('开任务、挂步骤、结束：步骤不出现在顶层，任务行�
 
   const end = await api('POST', '/v1/runs/end', { token: tok.token, json: { run } });
   assert.equal(end.status, 200, JSON.stringify(end.data));
-  assert.deepEqual([end.data.run, end.data.steps, end.data.failed, end.data.denied, end.data.reason], [run, 3, 1, 1, 'end']);
+  assert.deepEqual(
+    [end.data.run, end.data.steps, end.data.failed, end.data.denied, end.data.nonZeroExit, end.data.reason],
+    [run, 3, 0, 1, 1, 'end'],
+    '非零退出不算失败，单独数',
+  );
   assert.ok(end.data.durationMs >= 0);
   // 再结束一次原样返回，别人结束不了
   assert.deepEqual((await api('POST', '/v1/runs/end', { token: tok.token, json: { run } })).data, end.data);
@@ -1468,8 +1501,8 @@ await t('开任务、挂步骤、结束：步骤不出现在顶层，任务行�
   assert.equal(after.data.error, '任务已经结束，请重新开一个');
 
   row = await runRow(run);
-  assert.equal(row.outcome, 'steps=3 failed=1 denied=1');
-  assert.deepEqual([row.run.steps, row.run.failed, row.run.denied], [3, 1, 1]);
+  assert.equal(row.outcome, 'steps=3 failed=0 denied=1 nonzero=1');
+  assert.deepEqual([row.run.steps, row.run.failed, row.run.denied, row.run.nonzero], [3, 0, 1, 1]);
   assert.equal((await api('GET', '/v1/admin/tokens')).data.find((x) => x.id === tok.id).useCount, 3);
   // 步骤不出现在顶层：这个身份的顶层只有任务和两次被拒的尝试
   const top = (await api('GET', `/v1/admin/audit?limit=100&actor=run-a-${RUN}`)).data;
@@ -1534,7 +1567,7 @@ await t('开任务的检查：机器不存在 404、令牌范围外 403、次数
   assert.equal(late.data.error, '任务空闲超过 15 分钟，已经结束，请重新开一个');
   assert.equal((await openRunAs(scoped.token, 't-ed', 'new')).status, 201);
   const [o] = d1(`SELECT outcome, duration_ms FROM audit WHERE id = ${old}`);
-  assert.deepEqual([o.outcome, o.duration_ms], ['steps=1 failed=0 denied=0 idle', 5 * 60_000 + 1500]);
+  assert.deepEqual([o.outcome, o.duration_ms], ['steps=1 failed=0 denied=0 nonzero=0 idle', 5 * 60_000 + 1500]);
   // 比令牌签发得还早的任务：是吊销前同名令牌开的，当它不存在
   d1(`INSERT INTO audit (ts, actor, action, connection, detail, outcome) VALUES (${ts - 120_000}, '${who}', 'run', 't-ed', 'older', 'started')`);
   const older = d1(`SELECT id FROM audit WHERE actor = '${who}' AND action = 'run' AND ts = ${ts - 120_000}`)[0].id;
@@ -1551,8 +1584,8 @@ await t('列审计时收尾过了总时长的任务；结束时按到期原因�
   );
   const rows = (await api('GET', `/v1/admin/audit?limit=10&actor=${who}`)).data;
   assert.equal(rows.length, 1);
-  assert.deepEqual([rows[0].outcome, rows[0].duration_ms], ['steps=1 failed=1 denied=0 expired', 4 * 3_600_000]);
-  assert.equal(d1(`SELECT outcome FROM audit WHERE id = ${rows[0].id}`)[0].outcome, 'steps=1 failed=1 denied=0 expired');
+  assert.deepEqual([rows[0].outcome, rows[0].duration_ms], ['steps=1 failed=0 denied=0 nonzero=1 expired', 4 * 3_600_000]);
+  assert.equal(d1(`SELECT outcome FROM audit WHERE id = ${rows[0].id}`)[0].outcome, 'steps=1 failed=0 denied=0 nonzero=1 expired');
 });
 await t('MCP：ssh_run_start / ssh_run_end，runId 挂 ssh_exec、ssh_write_file、ssh_read_file；和同名令牌的普通调用不是一个身份', async () => {
   const tok = await runTok('run-m', { maxUses: 10 });
@@ -1579,6 +1612,52 @@ await t('MCP：ssh_run_start / ssh_run_end，runId 挂 ssh_exec、ssh_write_file
   assert.deepEqual(row.commands[0].detail, 'echo m1');
   const tools = (await api('POST', '/mcp', { token: tok.token, json: { jsonrpc: '2.0', id: 1, method: 'tools/list' } })).data.result.tools;
   assert.ok(tools.some((x) => x.name === 'ssh_run_start') && tools.some((x) => x.name === 'ssh_run_end'));
+});
+await t('MCP 任务统计：非零退出计 nonZeroExit 不计 failed；被拒绝计 denied；超时、认证失败计 failed；审计照常记退出码、不算失败', async () => {
+  const tok = await runTok('run-exit', { maxUses: 20 });
+  const call = (name, args) => mcpAs(tok.token, name, args);
+  const open = async (connection) => mcpJson(await call('ssh_run_start', { connection, purpose: '退出码' })).runId;
+  const exec = (connection, runId, command, extra = {}) => call('ssh_exec', { connection, command, runId, ...extra });
+
+  // 命令都跑完了：退出码 0、1、2
+  const ok = await open('t-pw');
+  for (const [command, code] of [
+    ['true', 0],
+    ['grep x /dev/null', 1],
+    ['ls /cfssh-no-such-path', 2],
+  ]) {
+    const r = await exec('t-pw', ok, command);
+    assert.equal(r.data.result.isError, false, `${command} ${JSON.stringify(r.data)}`);
+    assert.equal(mcpJson(r).exitCode, code, command);
+  }
+  let end = mcpJson(await call('ssh_run_end', { runId: ok }));
+  assert.deepEqual([end.steps, end.failed, end.denied, end.nonZeroExit], [3, 0, 0, 2], JSON.stringify(end));
+  let row = await runRow(ok);
+  assert.equal(row.outcome, 'steps=3 failed=0 denied=0 nonzero=2');
+  assert.deepEqual(row.commands.map((c) => c.outcome), ['exit=0', 'exit=1', 'exit=2'], '审计照常记退出码');
+  const mine = (qs) => api('GET', `/v1/admin/audit?limit=100&actor=${encodeURIComponent(`run-exit-${RUN}/mcp`)}&${qs}`);
+  assert.deepEqual((await mine('outcome=success')).data.map((x) => x.id), [ok], '只有非零退出的任务算成功');
+  assert.deepEqual((await mine('outcome=failure')).data, []);
+
+  // 被名单拒绝、超时
+  const bad = await open('t-pw');
+  const denied = await exec('t-pw', bad, 'rm -f /tmp/nothing');
+  assert.equal(denied.data.result.isError, true);
+  assert.match(denied.data.result.content[0].text, /^错误 403: /);
+  const slow = await exec('t-pw', bad, 'echo partial; sleep 60', { timeoutMs: 1000 });
+  assert.equal(slow.data.result.isError, true);
+  assert.deepEqual([mcpJson(slow).exitCode, mcpJson(slow).stdout], [null, 'partial\n']);
+  end = mcpJson(await call('ssh_run_end', { runId: bad }));
+  assert.deepEqual([end.steps, end.failed, end.denied, end.nonZeroExit], [2, 1, 1, 0], JSON.stringify(end));
+  assert.deepEqual((await mine('outcome=failure')).data.map((x) => x.id), [bad]);
+
+  // 认证失败
+  const auth = await open('t-badpw');
+  const af = await exec('t-badpw', auth, 'true');
+  assert.equal(af.data.result.isError, true);
+  assert.match(af.data.result.content[0].text, /认证失败/);
+  end = mcpJson(await call('ssh_run_end', { runId: auth }));
+  assert.deepEqual([end.steps, end.failed, end.denied, end.nonZeroExit], [1, 1, 0, 0], JSON.stringify(end));
 });
 await t('CLI：run start / --run 上传、执行、下载 / run end；上传完成那条挂上但不算一步', async () => {
   const st = cli(['run', 'start', 't-pw', 'CLI', '任务']);
@@ -1823,7 +1902,7 @@ await t('后台命令挂进任务；输出按设置留存；MCP 的 ssh_job_star
     assert.equal(st.status, 201, JSON.stringify(st.data));
     await drainJob(tok.token, st.data.job);
     const end = await api('POST', '/v1/runs/end', { token: tok.token, json: { run } });
-    assert.deepEqual([end.data.steps, end.data.failed], [1, 1]);
+    assert.deepEqual([end.data.steps, end.data.failed, end.data.nonZeroExit], [1, 0, 1]);
     let r = await runRow(run);
     assert.deepEqual(r.commands.map((c) => [c.detail, c.outcome]), [[`echo in-run-${RUN}; exit 2`, 'exit=2']]);
     if (cur.archiveBucket) {
@@ -1860,8 +1939,22 @@ await t('后台命令挂进任务；输出按设置留存；MCP 的 ssh_job_star
   assert.deepEqual([out, last.state, last.exitCode, last.jobId], ['mcp-job\ndone\n', 'exited', 0, jobId]);
   const fail = await mcpAs(tok.token, 'ssh_job_start', { connection: 't-pw', command: 'exit 5' });
   const fp = await mcpAs(tok.token, 'ssh_job_poll', { connection: 't-pw', jobId: mcpJson(fail).jobId, waitMs: 5000 });
-  assert.equal(mcpJson(fp).exitCode, 5);
-  assert.equal(fp.data.result.isError, true, '非零退出标 isError');
+  assert.deepEqual([mcpJson(fp).state, mcpJson(fp).exitCode], ['exited', 5]);
+  assert.equal(fp.data.result.isError, false, '非零退出照常返回，不标 isError');
+  const slow = await mcpAs(tok.token, 'ssh_job_start', { connection: 't-pw', command: 'echo half; sleep 60', timeoutMs: 1000 });
+  // 有新输出就先返回，接着取到结束为止
+  let tp;
+  let half = '';
+  let hso = 0;
+  for (let i = 0; i < 10; i++) {
+    tp = await mcpAs(tok.token, 'ssh_job_poll', { connection: 't-pw', jobId: mcpJson(slow).jobId, stdoutOffset: hso, waitMs: 8000 });
+    half += mcpJson(tp).stdout;
+    hso = mcpJson(tp).stdoutOffset;
+    if (mcpJson(tp).state !== 'running') break;
+    assert.equal(tp.data.result.isError, false, '还在跑的不标 isError');
+  }
+  assert.deepEqual([mcpJson(tp).state, half], ['timeout', 'half\n']);
+  assert.equal(tp.data.result.isError, true, '超时标 isError');
   const sl = await mcpAs(tok.token, 'ssh_job_start', { connection: 't-pw', command: 'sleep 4326' });
   const sp = await mcpAs(tok.token, 'ssh_job_stop', { connection: 't-pw', jobId: mcpJson(sl).jobId });
   assert.deepEqual([mcpJson(sp).state, mcpJson(sp).stopped], ['stopped', true]);
@@ -1874,17 +1967,17 @@ await t('后台命令比任务晚结束：任务的汇总跟着重算；有后�
   const st = await startJob(tok.token, { command: 'sleep 2; echo late; exit 3', run });
   assert.equal(st.status, 201, JSON.stringify(st.data));
   const end = await api('POST', '/v1/runs/end', { token: tok.token, json: { run } });
-  assert.deepEqual([end.data.steps, end.data.failed], [1, 0]);
+  assert.deepEqual([end.data.steps, end.data.failed, end.data.nonZeroExit], [1, 0, 0]);
   const close = await api('POST', '/v1/session/close', { token: tok.token, json: { connection: 't-pw' } });
   assert.deepEqual([close.status, close.data.closed, close.data.busy], [200, [], ['t-pw']]);
   const done = await drainJob(tok.token, st.data.job);
   assert.deepEqual([done.last.state, done.last.exitCode, done.stdout], ['exited', 3, 'late\n']);
   let r = await runRow(run);
-  for (let i = 0; i < 50 && r.outcome !== 'steps=1 failed=1 denied=0'; i++) {
+  for (let i = 0; i < 50 && r.outcome !== 'steps=1 failed=0 denied=0 nonzero=1'; i++) {
     await new Promise((res) => setTimeout(res, 100));
     r = await runRow(run);
   }
-  assert.equal(r.outcome, 'steps=1 failed=1 denied=0');
+  assert.equal(r.outcome, 'steps=1 failed=0 denied=0 nonzero=1');
 });
 /** 等远端这条命令的进程没了（收权后网关发 KILL，稍等一下） */
 const waitRemoteGone = async (pattern) => {

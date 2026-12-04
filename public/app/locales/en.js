@@ -1107,6 +1107,7 @@ export default {
   '成功 {n}': '{n} succeeded',
   '失败 {n}': '{n} failed',
   '被拒绝 {n}': '{n} denied',
+  '非零退出 {n}': { one: '1 non-zero exit', other: '{n} non-zero exits' },
   '进行中 {n}': '{n} in progress',
   '留存了这次的输出。': 'The output was saved.',
   '只存了开头和结尾。': 'Only the beginning and the end were saved.',

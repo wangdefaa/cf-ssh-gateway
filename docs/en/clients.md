@@ -62,6 +62,8 @@ Endpoint: `POST /mcp` (stateless Streamable HTTP returning JSON).
 
 Provides 10 tools: `ssh_list_connections`, `ssh_exec` (supports `privilege: "sudo" | "su"`), `ssh_read_file`, `ssh_write_file` (1 MiB cap, refuses overwrite by default; keeps the file mode when overwriting), `ssh_trust_host`, task tools `ssh_run_start` and `ssh_run_end`, and background command tools `ssh_job_start`, `ssh_job_poll`, and `ssh_job_stop`. `ssh_exec`, `ssh_job_start`, `ssh_read_file`, and `ssh_write_file` accept an optional `runId`.
 
+A command that runs to completion is a successful call: when `ssh_exec` or `ssh_job_poll` gets a non-zero exit code (`grep` with no match, a false `test`, and so on), the result is returned normally with the real `exitCode` for the caller to judge; a command killed by a signal has `exitCode: null` plus `signal`. `isError` is set only when the gateway could not complete the call: host unreachable, auth failure, host key not trusted or mismatched, denied by an allow/deny list, token expired or out of uses, timeout (partial output included), abnormal close, or a gateway error. To treat non-zero exits as errors, pass `failOnNonZeroExit: true` to `ssh_exec`; it only affects that response, not the audit log or task counts.
+
 To edit an existing file without clobbering concurrent changes, copy the `sha256: …` line returned by `ssh_read_file` into `ssh_write_file`'s `expectSha256` (no `overwrite` needed). The gateway checks the remote hash before writing and again before replacing; any mismatch returns 409 with the current hash and leaves the file untouched. SFTP cannot make the swap strictly atomic between checks, and the check caps at 8 MiB.
 
 ```bash
@@ -111,7 +113,7 @@ Send `Authorization: Bearer <token>`. Admin endpoints (`/v1/admin/*`) and the te
 | `POST /v1/jobs/poll` | `{connection, job, stdoutOffset?, stderrOffset?, waitMs?}` → `{job, state, exitCode, signal?, durationMs, stdout, stderr, stdoutOffset, stderrOffset, stdoutTotal, stderrTotal, stdoutSkipped, stderrSkipped, more}` |
 | `POST /v1/jobs/stop` | `{connection, job}` → same shape plus `stopped` (`true` if stopped now, `false` if already finished) |
 | `POST /v1/runs` | `{connection, purpose?}` → 201 `{run, idleTimeoutMs, maxDurationMs, maxSteps}` |
-| `POST /v1/runs/end` | `{run}` → `{run, steps, failed, denied, reason, durationMs}` |
+| `POST /v1/runs/end` | `{run}` → `{run, steps, failed, denied, nonZeroExit, reason, durationMs}` |
 | `POST /v1/trust-host` | `{connection, fingerprint, keyType?}` register a host key |
 | `POST /v1/upload/prepare` | `{connection, path, size, mtime, fileId}` → `{offset}` |
 | `PUT /v1/upload?connection&path&size&mtime&fileId&offset&final` | Upload a chunk from `offset` (32 MiB per chunk) |
@@ -128,7 +130,7 @@ Group multi-step work on a single machine into one collapsible entry in the audi
 
 1. `POST /v1/runs` writes an `action=run` entry (`purpose` max 120 chars, whitespace collapsed) without touching the machine or counting as a use. The machine must exist in the token's scope, and exhausted tokens cannot open tasks.
 2. Subsequent calls pass `run`. Before counting a use or writing `started`, the gateway checks that the task belongs to the exact same audit identity (a CLI task cannot be used over MCP), targets the same machine, is still open and within time limits, and has fewer than 500 steps. Mismatched identity or missing task returns 404; other violations return 409, logging a failed entry without consuming a use or falling back to standalone execution.
-3. `POST /v1/runs/end` writes the summary (`steps`, `failed`, `denied`) and duration. Only the creator can end it; repeating the call returns the same summary.
+3. `POST /v1/runs/end` writes the summary (`steps`, `failed`, `denied`, `nonZeroExit`) and duration. Only the creator can end it; repeating the call returns the same summary. `failed` counts only gateway-level failures (connection, auth, host key, timeout, abnormal close, stopped job, gateway error) and denied steps go in `denied`; commands that finished with a non-zero exit code go in `nonZeroExit` and are not failures.
 
 Every step still gets a normal audit row, use count, and policy check with `parent_id` pointing to the task. Tasks close automatically after 15 minutes idle (measured from when the last step finished, or from the start if there are none; a task is never idle while a step is still running) or 4 hours total (`reason`: `idle`, `expired`, or `end`), and summaries are filled in on audit listing, next task start on the same machine, or daily cleanup. Upload chunks skip the idle check and attach on completion/error only if ownership matches and the task is within its 4-hour limit. A step that finishes after its task has closed (a background command, for example) triggers a recount of the summary.
 

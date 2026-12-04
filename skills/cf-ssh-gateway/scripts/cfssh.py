@@ -1437,7 +1437,7 @@ HELP = '''cfssh %s —— cf-ssh-gateway 命令行客户端
   upload [选项] <连接名> <本地路径> <远端路径>         上传（断点续传，--recursive 递归目录，--run 挂进任务）
   download [选项] <连接名> <远端路径> <本地路径>       下载（断点续传，--recursive 递归目录，--run 挂进任务）
   run start <连接名> "<目的>"                         开一个任务，输出任务 id（同一台机器上要做多步时用）
-  run end <任务 id>                                  结束任务，输出步数、失败和被拒绝的步数
+  run end <任务 id>                                  结束任务，输出步数、失败、被拒绝和非零退出的步数
   job start [选项] <连接名> "<命令>"                  在后台执行要跑很久的命令，输出 job id（选项同 exec，--timeout 默认 30 分钟，最长 4 小时）
   job wait <连接名> <job id>                          跟着输出直到命令结束，退出码同 exec
   job poll [--wait <ms>] [--stdout-offset N] [--stderr-offset N] <连接名> <job id>

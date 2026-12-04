@@ -229,7 +229,7 @@ claude.ai 这类客户端经 OAuth 接入时用，流程见 [clients.md](clients
 | `q` | 关键字（≤200 字符），不分 ASCII 大小写子串匹配 `detail`、`actor`、`connection`，同时命中终端命令和任务步骤并返回其顶层记录 |
 | `actor` | 身份精确匹配；写基础名如 `laptop` 会同时匹配 `laptop/mcp` 和 `laptop(a@b.com)`，写 `laptop/mcp` 则只匹配 MCP |
 | `action` | 精确匹配，以 `.` 结尾按前缀匹配（如 `token.`）；包含对应步骤的任务一并返回（≤64 字符，限字母数字及 `. _ -`） |
-| `outcome` | `running`（`started`）、`failure`（`error*`、`timeout`、`abnormal`、`stopped`、`missing`、非 0 `exit=N`、`cmd-audit-failed`、含失败/被拒步骤的任务）、`success`（其余全部，含终端任意退出码） |
+| `outcome` | `running`（`started`）、`failure`（`error*`、`timeout`、`abnormal`、`stopped`、`missing`、`cmd-audit-failed`、含失败/被拒步骤的任务）、`success`（其余全部，含命令和终端的任意退出码：命令跑完就不算失败） |
 
 仅 `connection` 和 `from`/`to` 有索引（避免多索引占 D1 每日 10 万行写入额度），大表查询建议配合时间或机器筛选。审计页仅输关键字即时搜索时不带 `count=1`（多取 1 条探下一页），回车或到尾页才计数。
 
@@ -243,8 +243,8 @@ claude.ai 这类客户端经 OAuth 接入时用，流程见 [clients.md](clients
     "exec_output": null, "recording": "saved", "command_count": 3,
     "commands": [{ "id": 41, "ts": 1764479010000, "detail": "sudo systemctl restart nginx", "outcome": "cmd" }] },
   { "id": 30, "ts": 1764478000000, "actor": "laptop", "action": "run", "connection": "web-1",
-    "detail": "升级 nginx", "outcome": "steps=2 failed=1 denied=0", "duration_ms": 61000, "parent_id": null,
-    "exec_output": null, "command_count": 2, "run": { "steps": 2, "failed": 1, "denied": 0, "last_ts": 1764478050000 },
+    "detail": "升级 nginx", "outcome": "steps=2 failed=0 denied=0 nonzero=1", "duration_ms": 61000, "parent_id": null,
+    "exec_output": null, "command_count": 2, "run": { "steps": 2, "failed": 0, "denied": 0, "nonzero": 1, "last_ts": 1764478050000 },
     "commands": [
       { "id": 31, "ts": 1764478001000, "action": "exec", "detail": "nginx -t", "outcome": "exit=1", "duration_ms": 80, "exec_output": "saved" },
       { "id": 33, "ts": 1764478050000, "action": "exec", "detail": "apt-get install -y nginx", "outcome": "exit=0", "duration_ms": 9000, "exec_output": "truncated" }
@@ -257,7 +257,7 @@ claude.ai 这类客户端经 OAuth 接入时用，流程见 [clients.md](clients
 - `exec_output`（仅 `exec` 可能有值，后台写入所以刚完的命令略有延迟）：`null`（未开留存或未执行）、`saved`、`truncated`（超 256 KiB 仅留头尾）、`empty`（无输出）、`failed`（存失败）、`expired`（按当前保留期限和清理水位即时换算）。
 - `recording`（仅开了录像的 `shell` 带此字段）：`recording`（正在录或网关重启中断）、`saved`、`truncated`（超 8 MiB）、`failed`、`expired`（换算同 `exec_output`）。
 - `shell` 附最近 200 条正序 `commands` 和 `command_count`，子记录 `outcome` 为 `cmd` / `cmd-screen` / `cmd-keys` / `hidden`。
-- `run`（任务）进行中 `outcome` 为 `started`，结束后为 `steps=N failed=N denied=N`（自动结束附 ` idle` 或 ` expired`，超期未结算的在列表返回前补写）；附实时统计 `run` 及最近 200 步 `commands`（`command_count` 含上传完成记录，`run.steps` 不含）。
+- `run`（任务）进行中 `outcome` 为 `started`，结束后为 `steps=N failed=N denied=N nonzero=N`（自动结束附 ` idle` 或 ` expired`，超期未结算的在列表返回前补写）。`failed` 只数网关层面的失败（连接、认证、指纹、超时、异常断开、后台命令被停掉、网关出错），被拒绝的数在 `denied`，命令跑完但退出码非 0 的数在 `nonzero`、不算失败；早先的汇总没有 `nonzero`，非零退出算在 `failed` 里。附实时统计 `run` 及最近 200 步 `commands`（`command_count` 含上传完成记录，`run.steps` 不含）。
 
 ### `GET /v1/admin/audit?parent=40&limit=5000&after=0`
 

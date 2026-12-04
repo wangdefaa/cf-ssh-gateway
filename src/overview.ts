@@ -7,14 +7,16 @@ export type AuditOutcomeFilter = 'success' | 'failure' | 'running';
 
 /**
  * 失败：以 error 开头（被拒绝、连接或认证失败、网关报错）、timeout、abnormal、stopped（后台命令被停掉）、missing（要删的东西不存在），
- * 命令的退出码不是 0，终端命令审计没写进去（cmd-audit-failed），结束的任务里有失败或被拒绝的步骤（见 run.ts）。
- * 终端会话的退出码不算失败（Ctrl-C 退出是 130），列表里也只是中性的 exit N。
+ * 终端命令审计没写进去（cmd-audit-failed），结束的任务里有失败或被拒绝的步骤（见 run.ts）。
+ * 命令跑完拿到的退出码不管是几都不算失败（grep 没匹配是 1，终端 Ctrl-C 退出是 130），列表里只是中性的 exit N。
  * 进行中：started（还没结束，或者网关中途出错没补上结果）。其余都是成功。
  */
 export const OUTCOME_FAILED = `(outcome LIKE 'error%' OR outcome IN ('timeout', 'abnormal', 'stopped', 'missing')
-  OR (outcome LIKE 'exit=%' AND outcome <> 'exit=0' AND outcome NOT LIKE 'exit=0 %' AND action <> 'shell')
   OR outcome LIKE '% cmd-audit-failed'
   OR (action = 'run' AND (outcome GLOB '* failed=[1-9]*' OR outcome GLOB '* denied=[1-9]*')))`;
+
+/** 命令跑完了、退出码不是 0（被信号终止的记成 exit=信号名或 exit=null）：任务汇总里单独数，不算失败 */
+export const OUTCOME_NONZERO_EXIT = "(outcome LIKE 'exit=%' AND outcome <> 'exit=0' AND outcome NOT LIKE 'exit=0 %')";
 
 /** 任务最长多久（同 run.ts 的 RUN_MAX_MS，单元测试核对两边一致）：总览按步骤统计时，往前多找这么久开的任务 */
 export const RUN_SPAN_MS = 4 * 3_600_000;

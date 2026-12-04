@@ -81,7 +81,7 @@ const TOOLS = [
     name: 'ssh_exec',
     title: '在远端执行命令',
     description:
-      '在指定连接上执行 shell 命令，返回 exitCode/stdout/stderr。受连接和令牌配置的命令黑白名单限制。危险操作执行前必须先征得用户同意。',
+      '在指定连接上执行 shell 命令，返回 exitCode/stdout/stderr。命令跑完就算调用成功：退出码不是 0（grep 没匹配、test 条件不成立、ls 的路径不存在等）也正常返回，exitCode 如实给出，由调用方判断；被信号终止时 exitCode 为 null，另带 signal。只有网关没能完成这次调用（连不上、认证失败、主机公钥未登记或不一致、被名单拒绝、令牌过期或次数用完、超时、连接异常断开、网关出错）才标记为错误，超时时带上已拿到的输出。受连接和令牌配置的命令黑白名单限制。危险操作执行前必须先征得用户同意。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -96,6 +96,10 @@ const TOOLS = [
           description: '用 sudo 或 su 提权执行（目标用户和密码在网关的机器设置里，要机器允许提权）。只支持非交互命令',
         },
         runId: { type: 'integer', minimum: 1, description: '挂进哪个任务（ssh_run_start 返回的 runId），可选' },
+        failOnNonZeroExit: {
+          type: 'boolean',
+          description: '设为 true 时退出码不是 0 也把这次调用标记为错误，默认 false。只影响这次返回，审计和任务统计照旧',
+        },
       },
       required: ['connection', 'command'],
       additionalProperties: false,
@@ -134,7 +138,7 @@ const TOOLS = [
   {
     name: 'ssh_job_poll',
     title: '取后台命令的输出',
-    description: `取 ssh_job_start 开的命令的输出。第一次偏移不填，之后填上次返回的 stdoutOffset、stderrOffset。state 是 running 表示还在跑；more 为 true 表示还有没取完的输出，马上再取。waitMs 让网关等到有新输出或命令结束再返回（默认 10000，最长 ${JOB_WAIT_MAX}），不用频繁调用。每路只留最近 1 MiB，取得太慢时 stdoutSkipped / stderrSkipped 是跳过的字节数。`,
+    description: `取 ssh_job_start 开的命令的输出。第一次偏移不填，之后填上次返回的 stdoutOffset、stderrOffset。state 是 running 表示还在跑；more 为 true 表示还有没取完的输出，马上再取。waitMs 让网关等到有新输出或命令结束再返回（默认 10000，最长 ${JOB_WAIT_MAX}），不用频繁调用。每路只留最近 1 MiB，取得太慢时 stdoutSkipped / stderrSkipped 是跳过的字节数。命令结束时退出码不是 0 也正常返回（state 是 exited，exitCode 如实给出，由调用方判断）；只有超时（timeout）和连接异常断开（abnormal）标记为错误。`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -240,7 +244,8 @@ const TOOLS = [
   {
     name: 'ssh_run_end',
     title: '结束任务',
-    description: '做完后结束任务，返回步数、失败和被拒绝的步数。忘了调用也会在空闲 15 分钟后自动结束。',
+    description:
+      '做完后结束任务，返回步数（steps）、失败（failed，只数连不上、超时、网关出错这类没能完成的步骤）、被拒绝（denied），以及命令跑完但退出码不是 0 的步数（nonZeroExit，不算失败）。忘了调用也会在空闲 15 分钟后自动结束。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -267,10 +272,13 @@ function text(t: string, isError = false) {
   return { content: [{ type: 'text', text: t }], isError };
 }
 
-/** 后台命令的状态和这一段输出；结束了但没成功（非零退出、超时、异常断开）时标 isError */
+/**
+ * 后台命令的状态和这一段输出。超时、连接异常断开（命令没跑完、输出不完整）时标 isError；
+ * 正常结束的不管退出码是几都不标，由调用方看 exitCode
+ */
 function jobText(r: JobView & { stopped?: boolean }) {
   const { ok: _, job, ...rest } = r;
-  const failed = r.state === 'timeout' || r.state === 'abnormal' || (r.state === 'exited' && r.exitCode !== 0);
+  const failed = r.state === 'timeout' || r.state === 'abnormal';
   return text(JSON.stringify({ jobId: job, ...rest }, null, 2), failed);
 }
 
@@ -299,6 +307,7 @@ async function callTool(name: string, args: Json, env: Env, ctx: ExecutionContex
         privilege: optPrivilege(args.privilege),
         scope,
       };
+      const failOnNonZero = optBool(args.failOnNonZeroExit, 'failOnNonZeroExit') ?? false;
       const e = { action: 'exec', connection: p.connection, detail: await execAuditDetail(env, p) };
       const parentId = await runParent(env, ctx, who, runParam(args.runId), e);
       const r = await audited(
@@ -319,7 +328,10 @@ async function callTool(name: string, args: Json, env: Env, ctx: ExecutionContex
       if (r.truncated || out.clipped || err.clipped) {
         body.truncated = `输出超过 ${MCP_OUTPUT_MAX} 字符已截断，完整内容请重定向到文件后用 cfssh download 取回`;
       }
-      return text(JSON.stringify(body, null, 2), r.exitCode !== 0 || r.timedOut || r.abnormal);
+      // 命令跑完拿到退出码（或被信号终止）就是调用成功，退出码交给调用方判断；
+      // 超时、异常断开时命令没跑完、输出不完整，才算这次调用失败（已拿到的输出照样带上）
+      const failed = r.timedOut || r.abnormal || (failOnNonZero && r.exitCode !== 0);
+      return text(JSON.stringify(body, null, 2), failed);
     }
     case 'ssh_job_start': {
       const p = {
@@ -459,7 +471,13 @@ async function callTool(name: string, args: Json, env: Env, ctx: ExecutionContex
     }
     case 'ssh_run_end': {
       const r = await endRun(env, who, intParam(args.runId, 'runId', 1, Number.MAX_SAFE_INTEGER));
-      return text(JSON.stringify({ runId: r.run, steps: r.steps, failed: r.failed, denied: r.denied, reason: r.reason }, null, 2));
+      return text(
+        JSON.stringify(
+          { runId: r.run, steps: r.steps, failed: r.failed, denied: r.denied, nonZeroExit: r.nonZeroExit, reason: r.reason },
+          null,
+          2,
+        ),
+      );
     }
   }
   return null;

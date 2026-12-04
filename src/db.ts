@@ -11,6 +11,7 @@ import { networkBinding } from './network';
 import {
   AUDIT_TS_SLACK,
   OUTCOME_FAILED,
+  OUTCOME_NONZERO_EXIT,
   OUTCOME_SQL,
   machinesCountSql,
   recentFailuresSql,
@@ -590,6 +591,8 @@ export interface RunListStats {
   steps: number;
   failed: number;
   denied: number;
+  /** 跑完了、退出码不是 0 的步数（不算失败） */
+  nonzero: number;
   /** 最后一步做完的时间（开始时间加耗时） */
   last_ts: number | null;
   /** 还在跑的步骤数 */
@@ -748,6 +751,8 @@ export async function countAudit(
 const RUN_STEP = "action <> 'upload'";
 /** 任务里失败的步骤（不含被拒绝，被拒绝单独数） */
 const RUN_FAILED = `${OUTCOME_FAILED} AND NOT ${OUTCOME_DENIED}`;
+/** 任务里跑完了、但退出码不是 0 的步骤（不算失败） */
+const RUN_NONZERO = `${OUTCOME_NONZERO_EXIT} AND ${RUN_STEP}`;
 
 /** 挂步骤前读任务记录，步数和最后一步的时间一起读（走 audit_parent 索引） */
 export async function getRunState(env: Env, id: number): Promise<RunState | null> {
@@ -763,7 +768,7 @@ export async function getRunState(env: Env, id: number): Promise<RunState | null
 }
 
 /**
- * 结束任务：按子记录数出步数、失败、被拒绝，连同时长写回任务记录。
+ * 结束任务：按子记录数出步数、失败、被拒绝、非零退出，连同时长写回任务记录。
  * 只改还在进行的（outcome = started）；返回这次写下的汇总，已经结束过的返回 null
  */
 export async function finishRun(env: Env, run: { id: number; ts: number }, reason: RunEndReason, now: number): Promise<RunCounts | null> {
@@ -772,12 +777,13 @@ export async function finishRun(env: Env, run: { id: number; ts: number }, reaso
        COALESCE(SUM(CASE WHEN ${RUN_STEP} THEN 1 ELSE 0 END), 0) AS steps,
        COALESCE(SUM(CASE WHEN ${RUN_FAILED} THEN 1 ELSE 0 END), 0) AS failed,
        COALESCE(SUM(CASE WHEN ${OUTCOME_DENIED} THEN 1 ELSE 0 END), 0) AS denied,
+       COALESCE(SUM(CASE WHEN ${RUN_NONZERO} THEN 1 ELSE 0 END), 0) AS nonzero,
        MAX(ts + COALESCE(duration_ms, 0)) AS last_end
      FROM audit WHERE parent_id = ?`,
   )
     .bind(run.id)
     .first<RunCounts & { last_end: number | null }>();
-  const counts: RunCounts = { steps: c?.steps ?? 0, failed: c?.failed ?? 0, denied: c?.denied ?? 0 };
+  const counts: RunCounts = { steps: c?.steps ?? 0, failed: c?.failed ?? 0, denied: c?.denied ?? 0, nonzero: c?.nonzero ?? 0 };
   const r = await env.DB.prepare("UPDATE audit SET outcome = ?, duration_ms = ? WHERE id = ? AND action = 'run' AND outcome = 'started'")
     .bind(runOutcome(counts, reason), runDuration(run, reason, now, c?.last_end ?? null), run.id)
     .run();
@@ -795,6 +801,7 @@ async function refreshRunWhere(env: Env, where: string, bind: number): Promise<v
          (SELECT 'steps=' || COALESCE(SUM(CASE WHEN ${RUN_STEP} THEN 1 ELSE 0 END), 0)
             || ' failed=' || COALESCE(SUM(CASE WHEN ${RUN_FAILED} THEN 1 ELSE 0 END), 0)
             || ' denied=' || COALESCE(SUM(CASE WHEN ${OUTCOME_DENIED} THEN 1 ELSE 0 END), 0)
+            || ' nonzero=' || COALESCE(SUM(CASE WHEN ${RUN_NONZERO} THEN 1 ELSE 0 END), 0)
           FROM audit k WHERE k.parent_id = audit.id)
          || CASE WHEN outcome LIKE '% idle' THEN ' idle' WHEN outcome LIKE '% expired' THEN ' expired' ELSE '' END
        WHERE ${where} AND action = 'run' AND parent_id IS NULL AND outcome LIKE 'steps=%'`,
@@ -969,7 +976,7 @@ export async function listAudit(env: Env, q: AuditQuery): Promise<unknown[]> {
     if (r.action !== 'shell' && r.action !== 'run') continue;
     r.commands = [];
     r.command_count = 0;
-    if (r.action === 'run') r.run = { steps: 0, failed: 0, denied: 0, last_ts: null, busy: 0 };
+    if (r.action === 'run') r.run = { steps: 0, failed: 0, denied: 0, nonzero: 0, last_ts: null, busy: 0 };
     parents.set(r.id, r);
   }
   const ids = [...parents.keys()];
@@ -983,6 +990,7 @@ export async function listAudit(env: Env, q: AuditQuery): Promise<unknown[]> {
                 SUM(CASE WHEN ${RUN_STEP} THEN 1 ELSE 0 END) OVER w AS steps,
                 SUM(CASE WHEN ${RUN_FAILED} THEN 1 ELSE 0 END) OVER w AS failed,
                 SUM(CASE WHEN ${OUTCOME_DENIED} THEN 1 ELSE 0 END) OVER w AS denied,
+                SUM(CASE WHEN ${RUN_NONZERO} THEN 1 ELSE 0 END) OVER w AS nonzero,
                 MAX(ts + COALESCE(duration_ms, 0)) OVER w AS last_ts,
                 SUM(CASE WHEN outcome = 'started' THEN 1 ELSE 0 END) OVER w AS busy
          FROM audit WHERE parent_id IN (${chunk.map(() => '?').join(',')})
@@ -1021,7 +1029,7 @@ export async function listAudit(env: Env, q: AuditQuery): Promise<unknown[]> {
         duration_ms: c.duration_ms,
         exec_output: c.exec_output,
       });
-      p.run = { steps: c.steps, failed: c.failed, denied: c.denied, last_ts: c.last_ts, busy: c.busy };
+      p.run = { steps: c.steps, failed: c.failed, denied: c.denied, nonzero: c.nonzero, last_ts: c.last_ts, busy: c.busy };
     }
   }
   return rows;

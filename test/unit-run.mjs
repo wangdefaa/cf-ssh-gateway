@@ -90,12 +90,38 @@ t('自动结束的时间：空闲从最后一步算（没有步骤从开任务�
   assert.equal(runOverdue(run({ outcome: 'steps=0 failed=0 denied=0 idle' }), T0 + RUN_MAX_MS), false, '已经结束的不算');
 });
 
-t('结果的格式：主动结束不带后缀，自动结束带 idle / expired；能原样解析回来', () => {
-  assert.equal(runOutcome({ steps: 3, failed: 1, denied: 0 }, 'end'), 'steps=3 failed=1 denied=0');
-  assert.equal(runOutcome({ steps: 0, failed: 0, denied: 0 }, 'idle'), 'steps=0 failed=0 denied=0 idle');
-  assert.deepEqual(parseRunOutcome('steps=12 failed=0 denied=2 expired'), { steps: 12, failed: 0, denied: 2, reason: 'expired' });
-  assert.deepEqual(parseRunOutcome('steps=3 failed=1 denied=0'), { steps: 3, failed: 1, denied: 0, reason: 'end' });
-  for (const bad of ['started', 'exit=0', 'steps=1 failed=0', 'steps=1 failed=0 denied=0 later', null, 3]) assert.equal(parseRunOutcome(bad), null);
+t('结果的格式：主动结束不带后缀，自动结束带 idle / expired；能原样解析回来；早先没有 nonzero 的也能解析', () => {
+  assert.equal(runOutcome({ steps: 3, failed: 1, denied: 0, nonzero: 2 }, 'end'), 'steps=3 failed=1 denied=0 nonzero=2');
+  assert.equal(runOutcome({ steps: 0, failed: 0, denied: 0, nonzero: 0 }, 'idle'), 'steps=0 failed=0 denied=0 nonzero=0 idle');
+  assert.deepEqual(parseRunOutcome('steps=12 failed=0 denied=2 nonzero=5 expired'), {
+    steps: 12,
+    failed: 0,
+    denied: 2,
+    nonzero: 5,
+    reason: 'expired',
+  });
+  assert.deepEqual(parseRunOutcome('steps=3 failed=1 denied=0 nonzero=1'), { steps: 3, failed: 1, denied: 0, nonzero: 1, reason: 'end' });
+  // 早先写下的汇总
+  assert.deepEqual(parseRunOutcome('steps=12 failed=0 denied=2 expired'), { steps: 12, failed: 0, denied: 2, nonzero: 0, reason: 'expired' });
+  assert.deepEqual(parseRunOutcome('steps=3 failed=1 denied=0'), { steps: 3, failed: 1, denied: 0, nonzero: 0, reason: 'end' });
+  for (const c of [
+    { steps: 4, failed: 0, denied: 0, nonzero: 2 },
+    { steps: 7, failed: 1, denied: 3, nonzero: 0 },
+  ]) {
+    for (const reason of ['end', 'idle', 'expired']) assert.deepEqual(parseRunOutcome(runOutcome(c, reason)), { ...c, reason });
+  }
+  for (const bad of [
+    'started',
+    'exit=0',
+    'steps=1 failed=0',
+    'steps=1 failed=0 denied=0 later',
+    'steps=1 failed=0 denied=0 nonzero=',
+    'steps=1 failed=0 denied=0 idle nonzero=1',
+    null,
+    3,
+  ]) {
+    assert.equal(parseRunOutcome(bad), null);
+  }
 });
 
 t('时长：主动结束算到这一刻；空闲结束算到最后一步做完；超时就是总时长', () => {
