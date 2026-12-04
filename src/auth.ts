@@ -10,6 +10,7 @@ import {
 } from './access';
 import { safeEqual, tokenHash } from './crypto';
 import { findActiveToken, touchToken } from './db';
+import { ACCESS_TOKEN_RE, MCP_PATH, bearerChallenge, findAccess, mcpResource, oauthActorName, touchGrant } from './oauth';
 import { type TokenScope, scopeFromRow } from './scope';
 
 export interface Actor {
@@ -35,6 +36,19 @@ export interface Actor {
    * 另外三项是鉴权时读到的有效期和次数，whoami 原样返回。
    */
   issued?: IssuedToken;
+  /**
+   * 用 OAuth 访问令牌（cfo_）进来的才有：是哪条授权、什么时候批准的。范围在 scope 里，和网页签发的令牌一样受限。
+   * 只在 /mcp 上认，不能调 /v1 的接口，不能开终端，不能登录管理网页
+   */
+  oauth?: { grantId: string; createdAt: number };
+}
+
+/**
+ * 这个身份是什么时候开始存在的（令牌的签发时间、OAuth 授权的批准时间）。任务和后台命令按身份名归属：
+ * 比它还早开的是吊销前的同名身份留下的，不算这个身份的。管理 token 和静态 token 没有这个时间
+ */
+export function actorSince(actor: Actor): number | undefined {
+  return actor.issued?.createdAt ?? actor.oauth?.createdAt;
 }
 
 /** 网页签发的 token 的有效期和次数（鉴权时从库里现读） */
@@ -73,15 +87,19 @@ function apiTokens(env: Env): [string, string][] {
 /** 网页签发的 API token 格式：cfs_ + 32 字节的 base64url */
 export const ISSUED_TOKEN_RE = /^cfs_[A-Za-z0-9_-]{43}$/;
 
+/** 只配了一半时宁可拒绝服务，也不要让人误以为 Access 校验已经生效。配置没问题返回 null */
+export function accessMisconfigured(env: Env): Response | null {
+  if (!!env.ACCESS_TEAM_DOMAIN === !!env.ACCESS_AUD) return null;
+  return json(500, 'Cloudflare Access 配置不完整：ACCESS_TEAM_DOMAIN 和 ACCESS_AUD 必须同时设置');
+}
+
 /**
  * 校验可选的 Cloudflare Access JWT。没配置 Access 时返回 null；配置了就必须通过，返回 JWT 的 claims；
  * 失败返回错误响应。
  */
 export async function checkAccessClaims(req: Request, env: Env): Promise<Record<string, unknown> | null | Response> {
-  if (!!env.ACCESS_TEAM_DOMAIN !== !!env.ACCESS_AUD) {
-    // 只配了一半时宁可拒绝服务，也不要让人误以为 Access 校验已经生效
-    return json(500, 'Cloudflare Access 配置不完整：ACCESS_TEAM_DOMAIN 和 ACCESS_AUD 必须同时设置');
-  }
+  const bad = accessMisconfigured(env);
+  if (bad) return bad;
   if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD) return null;
   const jwt = req.headers.get('Cf-Access-Jwt-Assertion');
   if (!jwt) return json(403, '缺少 Cloudflare Access 凭证');
@@ -118,6 +136,7 @@ function logAuthFailure(req: Request, reason: string, header: string): void {
       commas: header.split(',').length - 1,
       tokenLength: token.length,
       issuedFormat: ISSUED_TOKEN_RE.test(token),
+      oauthFormat: ACCESS_TOKEN_RE.test(token),
       tokenPrefix: token.startsWith('cfs_') ? token.slice(0, 8) : '',
     }),
   );
@@ -128,12 +147,22 @@ export async function authenticate(req: Request, env: Env, ctx?: ExecutionContex
   const claims = await checkAccessClaims(req, env);
   if (claims instanceof Response) return claims;
   const identity = claims ? accessIdentity(claims) : '';
-
+  const url = new URL(req.url);
+  const isMcp = url.pathname === MCP_PATH;
   const header = req.headers.get('Authorization') || '';
+  // /mcp 的 401 带上 resource_metadata：claude.ai 靠它找到网关的授权服务器，开始 OAuth 登录。
+  // 只在没带 Authorization、或带的是 OAuth 访问令牌（cfo_）时给：用 cfs_ 令牌的 Claude Code 令牌过期了，
+  // 应该看到原来的报错，而不是被客户端自动带去走一遍它走不通的 OAuth。其他接口照旧
+  const challenge = (token?: string) => {
+    if (!isMcp) return { 'WWW-Authenticate': 'Bearer' };
+    if (token === undefined) return { 'WWW-Authenticate': header ? 'Bearer' : bearerChallenge(url.origin) };
+    return { 'WWW-Authenticate': ACCESS_TOKEN_RE.test(token) ? bearerChallenge(url.origin, 'invalid_token') : 'Bearer' };
+  };
+
   const m = /^Bearer\s+(\S+)$/i.exec(header);
   if (!m) {
     // 没带 token：配了 ACCESS_ADMIN_EMAILS 时，名单里的 Access 用户从管理网页直接当管理员
-    if (claims && env.ACCESS_ADMIN_EMAILS && new URL(req.url).pathname.startsWith('/v1/')) {
+    if (claims && env.ACCESS_ADMIN_EMAILS && url.pathname.startsWith('/v1/')) {
       const email = ssoAdminEmail(claims, parseAdminEmails(env.ACCESS_ADMIN_EMAILS));
       if (email && isSameOriginWebRequest(req)) return { name: email, admin: true, sso: true, access: true };
       if (!email && typeof claims.email === 'string') {
@@ -141,7 +170,7 @@ export async function authenticate(req: Request, env: Env, ctx?: ExecutionContex
       }
     }
     logAuthFailure(req, 'missing-bearer', header);
-    return json(401, '缺少 Bearer token', { 'WWW-Authenticate': 'Bearer' });
+    return json(401, '缺少 Bearer token', challenge());
   }
   const token = m[1];
 
@@ -163,7 +192,7 @@ export async function authenticate(req: Request, env: Env, ctx?: ExecutionContex
       // 过期用服务端时间判断，和「token 无效」分开报，调用方好提示人去换新令牌
       if (row.expires_at !== null && row.expires_at <= Date.now()) {
         logAuthFailure(req, 'expired', header);
-        return json(401, 'token 已过期', { 'WWW-Authenticate': 'Bearer' });
+        return json(401, 'token 已过期', challenge(token));
       }
       actor = {
         name: row.name,
@@ -182,9 +211,26 @@ export async function authenticate(req: Request, env: Env, ctx?: ExecutionContex
       else await touch;
     }
   }
+  if (!actor && isMcp && ACCESS_TOKEN_RE.test(token)) {
+    // OAuth 访问令牌只在 /mcp 上认，而且要是给这个地址发的（授权时绑定的 resource）。
+    // 每次请求都查库：吊销、过期、改了范围，下一次请求就生效
+    const now = Date.now();
+    const row = await findAccess(env.DB, token, now);
+    if (row && row.resource === mcpResource(url.origin)) {
+      actor = {
+        name: oauthActorName(row.name),
+        admin: false,
+        scope: scopeFromRow(row),
+        oauth: { grantId: row.grant_id, createdAt: row.created_at },
+      };
+      const touch = touchGrant(env.DB, row.grant_id, now).catch((err) => console.error('touch oauth grant failed', (err as Error)?.message));
+      if (ctx) ctx.waitUntil(touch);
+      else await touch;
+    }
+  }
   if (!actor) {
     logAuthFailure(req, 'no-match', header);
-    return json(401, 'token 无效', { 'WWW-Authenticate': 'Bearer' });
+    return json(401, 'token 无效', challenge(token));
   }
   if (identity) actor.name = `${actor.name}(${identity})`;
   if (isAccessUser(claims)) actor.access = true;

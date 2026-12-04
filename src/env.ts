@@ -35,6 +35,11 @@ export interface Env {
    * 在网页上改 VPC 网络绑定前，用版本 id 确认 CF_SCRIPT_NAME 指向的就是当前这个 Worker
    */
   CF_VERSION_METADATA?: { id?: string; tag?: string; timestamp?: string };
+  /**
+   * 只给本地开发和 e2e 用（写在 .dev.vars 里）：一份 OAuth 客户端元数据文档的 JSON 原文，代替联网去 claude.ai 取。
+   * 只在请求打到回环地址时生效，client_id 和回调地址的允许列表不因此放宽（见 oauthroute.ts）。线上不要配
+   */
+  OAUTH_CIMD_FIXTURE?: string;
 }
 
 /** 连接在 D1 中的一行 */

@@ -3386,6 +3386,276 @@ if (CHROME) {
   });
 } else console.log('  - 跳过机器详情页断开按钮的浏览器检查（找不到 Chrome，可以用 CHROME_PATH 指定）');
 
+console.log('\nOAuth 授权页和授权列表');
+{
+  const OAUTH_CLIENT = 'https://claude.ai/oauth/mcp-oauth-client-metadata';
+  const OAUTH_REDIRECT = 'https://claude.ai/api/mcp/auth_callback';
+  const newPkce = () => {
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    return { verifier, challenge: crypto.createHash('sha256').update(verifier).digest('base64url') };
+  };
+  /** claude.ai 打开的授权地址 */
+  const authorizeUrl = (challenge, over = {}) =>
+    `${U}/oauth/authorize?` +
+    new URLSearchParams({
+      response_type: 'code',
+      client_id: OAUTH_CLIENT,
+      redirect_uri: OAUTH_REDIRECT,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      state: `ui-${RUN}`,
+      resource: `${U}/mcp`,
+      ...over,
+    });
+  const tokenPost = async (form) => {
+    const res = await fetch(`${U}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(form).toString(),
+    });
+    return { status: res.status, data: await res.json() };
+  };
+  const mcpTool = (token, name, args) =>
+    api('POST', '/mcp', { token, json: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } } });
+  const grantByName = async (name) => (await api('GET', '/v1/admin/oauth/grants')).data.find((x) => x.name === name);
+  // 回调地址在 claude.ai 上，测试里不真的访问：页面要离开本站时记下目的地址并取消这次跳转
+  const TRAP_LEAVING = `navigation.addEventListener('navigate', (e) => { if (new URL(e.destination.url).origin !== location.origin) { window.__leftTo = e.destination.url; e.preventDefault(); } }); true`;
+  const leftTo = async (b, what) => {
+    await b.waitFor(`typeof window.__leftTo === 'string'`, 10_000, what);
+    return new URL(await b.js(`window.__leftTo`));
+  };
+  /** 不经页面，直接批准并换到令牌 */
+  const connectGrant = async (name, grant = {}) => {
+    const pk = newPkce();
+    const r = await api('POST', '/v1/admin/oauth/authorize', {
+      json: {
+        request: { clientId: OAUTH_CLIENT, redirectUri: OAUTH_REDIRECT, responseType: 'code', codeChallenge: pk.challenge, codeChallengeMethod: 'S256' },
+        grant: { name, connections: null, expiresAt: null, ...grant },
+      },
+    });
+    ok(r, 201);
+    const tok = await tokenPost({
+      grant_type: 'authorization_code',
+      code: new URL(r.data.redirectTo).searchParams.get('code'),
+      client_id: OAUTH_CLIENT,
+      redirect_uri: OAUTH_REDIRECT,
+      code_verifier: pk.verifier,
+    });
+    assert.equal(tok.status, 200, JSON.stringify(tok.data));
+    return { id: r.data.id, name, access: tok.data.access_token, refresh: tok.data.refresh_token };
+  };
+
+  await t('管理接口：批准、列表、吊销、删除只有管理身份能调；列表不带任何令牌', async () => {
+    const g = await connectGrant(`ui-og-api-${RUN}`, { connections: [C.pw] });
+    try {
+      const list = await api('GET', '/v1/admin/oauth/grants');
+      ok(list);
+      const row = list.data.find((x) => x.id === g.id);
+      assert.equal(row.actor, `oauth:${g.name}`);
+      assert.equal(row.clientHost, 'claude.ai');
+      assert.deepEqual(row.connections, [C.pw]);
+      assert.ok(row.activatedAt);
+      assert.ok(!/cf[cor]_|hash/i.test(JSON.stringify(list.data)));
+      for (const [m, p] of [
+        ['GET', '/v1/admin/oauth/grants'],
+        ['DELETE', `/v1/admin/oauth/grants/${g.id}`],
+        ['POST', `/v1/admin/oauth/grants/${g.id}/purge`],
+      ]) {
+        assert.equal((await api(m, p, { token: client.token })).status, 403, `${m} ${p}`);
+        // OAuth 访问令牌在 /v1 上不认
+        assert.equal((await api(m, p, { token: g.access })).status, 401, `${m} ${p}`);
+      }
+      assert.equal((await mcpTool(g.access, 'ssh_list_connections', {})).status, 200);
+    } finally {
+      await api('DELETE', `/v1/admin/oauth/grants/${g.id}`);
+      await api('POST', `/v1/admin/oauth/grants/${g.id}/purge`);
+    }
+  });
+
+  if (CHROME) {
+    await t('授权页（无头 Chrome）：没登录先登录再回来；写明客户端、回跳域名和提醒；选好范围批准后带授权码跳回 claude.ai，换到的令牌只能碰选中的机器', async () => {
+      const name = `ui-og-${RUN}`;
+      const pk = newPkce();
+      const b = await openChrome();
+      try {
+        await b.send('Page.navigate', { url: `${U}/#/login` });
+        await b.waitFor(`document.readyState === 'complete'`, 10_000, '登录页');
+        await b.js(`sessionStorage.clear(); localStorage.setItem('cfssh.lang', 'zh'); true`);
+        await b.send('Page.navigate', { url: authorizeUrl(pk.challenge) });
+        // 新开的窗口里没有管理 token：先到登录页，不画侧栏
+        await b.waitFor(`!!document.querySelector('#admin-token-input')`, 15_000, '登录框');
+        assert.equal(await b.js(`location.pathname`), '/oauth/authorize');
+        assert.equal(await b.js(`!!document.querySelector('.authz-card')`), false);
+        await b.js(
+          `(() => { const i = document.querySelector('#admin-token-input'); i.value = ${JSON.stringify(admin.token)}; i.dispatchEvent(new Event('input', { bubbles: true })); i.form.requestSubmit(); return true; })()`,
+        );
+        await b.waitFor(`!!document.querySelector('.authz-facts')`, 15_000, '授权页');
+        assert.equal(await b.js(`!!document.querySelector('.app-shell') || !!document.querySelector('.sidebar')`), false, '授权页不带侧栏');
+        const page = await b.js(`document.querySelector('.authz-card').innerText`);
+        assert.ok(page.includes('只批准你自己刚在 claude.ai 发起的连接'), page);
+        assert.ok(page.includes(OAUTH_REDIRECT), page);
+        assert.ok(page.includes(`${U}/mcp`), page);
+        assert.deepEqual(await b.js(`[...document.querySelectorAll('.authz-facts dd strong')].map((x) => x.textContent)`), ['claude.ai', 'claude.ai']);
+        assert.equal(await b.js(`getComputedStyle(document.querySelector('.authz-card .alert-warning')).display !== 'none'`), true);
+        // 机器范围不预选、有效期默认 30 天，都写在「批准后这个客户端可以」里
+        const summary = () => b.js(`[...document.querySelectorAll('.authz-summary li')].map((x) => x.textContent)`);
+        const first = await summary();
+        assert.equal(first[0], '机器范围还没选');
+        assert.match(first[2], /^到 .+ 为止$/);
+        assert.equal(await b.js(`document.querySelector('#authz-expiry').value`), '30d');
+        assert.equal(await b.js(`document.querySelectorAll('input[name="authzConnMode"]:checked').length`), 0);
+        // 页面刚显示出来的那一小会儿「批准」点不动（防双击劫持）；过后没选机器范围也批准不了
+        const approveBtn = `document.querySelector('.authz-actions .btn-primary')`;
+        const grantCount = async () => (await api('GET', '/v1/admin/oauth/grants')).data.length;
+        const before = await grantCount();
+        assert.equal(await b.js(`${approveBtn}.disabled`), true);
+        await b.js(`${approveBtn}.click(); document.querySelector('.authz-card form').requestSubmit(); true`);
+        await b.waitFor(`!${approveBtn}.disabled`, 5000, '批准按钮可点');
+        await b.js(`${approveBtn}.click(); true`);
+        await b.waitFor(`[...document.querySelectorAll('.authz-card form .field-error')].some((x) => x.textContent.includes('先选机器范围'))`, 3000, '没选机器范围的报错');
+        assert.equal(await b.js(`location.pathname`), '/oauth/authorize');
+        assert.equal(await grantCount(), before, '按钮锁着、或没选机器范围时，一条授权都不会建');
+        // 起名、只选一台机器、7 天、加一条黑名单
+        await b.js(
+          `(() => {
+            const set = (el, v) => { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); };
+            set(document.querySelector('#authz-name'), ${JSON.stringify(name)});
+            set(document.querySelector('#authz-expiry'), '7d');
+            document.querySelector('input[name="authzConnMode"][value="some"]').click();
+            const row = [...document.querySelectorAll('.conn-picker-row')].find((r) => r.querySelector('.mono').textContent === ${JSON.stringify(C.pw)});
+            row.querySelector('input').click();
+            set(document.querySelector('#authz-bl'), '^reboot');
+            return true;
+          })()`,
+        );
+        const picked = await summary();
+        assert.equal(picked[0], '1 台指定的机器');
+        assert.equal(picked[1], '命中黑名单的命令会被拒绝，其余都能执行，可以读写文件');
+        assert.match(picked[2], /^到 .+ 为止$/);
+        assert.equal(await grantByName(name), undefined, '点批准之前不留授权');
+        await b.js(TRAP_LEAVING);
+        await b.js(`document.querySelector('.authz-actions .btn-primary').click(); true`);
+        // 浏览器要去的地址：回调地址带一次性授权码和原样的 state
+        const back = await leftTo(b, '批准后跳回回调地址');
+        assert.equal(back.origin + back.pathname, OAUTH_REDIRECT);
+        assert.equal(back.searchParams.get('state'), `ui-${RUN}`);
+        const code = back.searchParams.get('code');
+        assert.match(code, /^cfc_[A-Za-z0-9_-]{43}$/);
+
+        const row = await grantByName(name);
+        assert.equal(back.searchParams.get('iss'), U);
+        assert.deepEqual(row.connections, [C.pw]);
+        assert.deepEqual(row.commandBlacklist, ['^reboot']);
+        assert.ok(Math.abs(row.expiresAt - (Date.now() + 7 * 86_400_000)) < 120_000);
+        assert.equal(row.activatedAt, null);
+        const tok = await tokenPost({
+          grant_type: 'authorization_code',
+          code,
+          client_id: OAUTH_CLIENT,
+          redirect_uri: OAUTH_REDIRECT,
+          code_verifier: pk.verifier,
+          resource: `${U}/mcp`,
+        });
+        assert.equal(tok.status, 200, JSON.stringify(tok.data));
+        const list = await mcpTool(tok.data.access_token, 'ssh_list_connections', {});
+        assert.deepEqual(JSON.parse(list.data.result.content[0].text).map((c) => c.name), [C.pw]);
+        const run = await mcpTool(tok.data.access_token, 'ssh_exec', { connection: C.pw, command: 'echo from-claude' });
+        assert.equal(JSON.parse(run.data.result.content[0].text).stdout, 'from-claude\n');
+        assert.match((await mcpTool(tok.data.access_token, 'ssh_exec', { connection: C.pw2, command: 'echo no' })).data.result.content[0].text, /^错误 403: /);
+        assert.match((await mcpTool(tok.data.access_token, 'ssh_exec', { connection: C.pw, command: 'reboot' })).data.result.content[0].text, /^错误 403: /);
+      } finally {
+        await b.close();
+        const row = await grantByName(name);
+        if (row) {
+          await api('DELETE', `/v1/admin/oauth/grants/${row.id}`);
+          await api('POST', `/v1/admin/oauth/grants/${row.id}/purge`);
+        }
+      }
+    });
+
+    await t('授权页（无头 Chrome）：回调地址不在允许列表里的请求只报错，没有批准和拒绝按钮，哪里都不跳；点拒绝带 access_denied 跳回', async () => {
+      const b = await openChrome();
+      try {
+        await b.send('Page.navigate', { url: `${U}/#/login` });
+        await b.waitFor(`document.readyState === 'complete'`, 10_000, '登录页');
+        await b.js(`sessionStorage.setItem('cfssh.adminToken', ${JSON.stringify(admin.token)}); localStorage.setItem('cfssh.lang', 'zh'); true`);
+        for (const over of [
+          { redirect_uri: 'https://evil.example/api/mcp/auth_callback' },
+          { client_id: 'https://evil.example/oauth/mcp-oauth-client-metadata' },
+          { code_challenge_method: 'plain' },
+        ]) {
+          await b.send('Page.navigate', { url: authorizeUrl(newPkce().challenge, over) });
+          await b.waitFor(`!!document.querySelector('.authz-card .alert-error')`, 15_000, `报错（${JSON.stringify(over)}）`);
+          assert.equal(await b.js(`document.querySelector('.authz-title').textContent`), '这个授权请求不能批准');
+          assert.equal(await b.js(`document.querySelectorAll('.authz-actions button, .authz-card form').length`), 0);
+          assert.equal(await b.js(`location.origin`), U);
+          assert.equal(await b.js(`[...document.querySelectorAll('.authz-card a')].every((a) => new URL(a.href).origin === location.origin)`), true);
+        }
+        // 同一个参数给两遍：页面不替它挑一个，交给网关拒绝
+        await b.send('Page.navigate', { url: `${authorizeUrl(newPkce().challenge)}&redirect_uri=${encodeURIComponent('https://evil.example/cb')}` });
+        await b.waitFor(`!!document.querySelector('.authz-card .alert-error')`, 15_000, '重复参数的报错');
+        // 合规的请求点拒绝
+        const before = (await api('GET', '/v1/admin/oauth/grants')).data.length;
+        await b.send('Page.navigate', { url: authorizeUrl(newPkce().challenge) });
+        await b.waitFor(`!!document.querySelector('.authz-actions .btn-secondary')`, 15_000, '授权页');
+        await b.js(TRAP_LEAVING);
+        await b.js(`document.querySelector('.authz-actions .btn-secondary').click(); true`);
+        const back = await leftTo(b, '拒绝后跳回回调地址');
+        assert.equal(back.origin + back.pathname, OAUTH_REDIRECT);
+        assert.equal(back.searchParams.get('error'), 'access_denied');
+        assert.equal(back.searchParams.get('state'), `ui-${RUN}`);
+        assert.equal(back.searchParams.get('code'), null);
+        assert.equal((await api('GET', '/v1/admin/oauth/grants')).data.length, before);
+      } finally {
+        await b.close();
+      }
+    });
+
+    await t('令牌页（无头 Chrome）：OAuth 授权列表写明客户端、范围和状态；吊销先弹确认框，确认后令牌马上失效；吊销了的才能删除', async () => {
+      const g = await connectGrant(`ui-og-list-${RUN}`, { connections: [C.pw] });
+      const b = await openChrome();
+      try {
+        await b.send('Page.navigate', { url: `${U}/#/login` });
+        await b.waitFor(`document.readyState === 'complete'`, 10_000, '登录页');
+        await b.js(
+          `window.__stale = true; sessionStorage.setItem('cfssh.adminToken', ${JSON.stringify(admin.token)}); localStorage.setItem('cfssh.lang', 'zh'); history.replaceState(null, '', '/#/tokens'); true`,
+        );
+        await b.send('Page.reload', { ignoreCache: true });
+        const row = `[...document.querySelectorAll('.oauth-card tbody tr')].find((r) => r.dataset.rowKey === ${JSON.stringify(g.id)})`;
+        const labels = () => b.js(`[...(${row}).querySelectorAll('.row-actions button')].map((x) => x.getAttribute('aria-label'))`);
+        const badge = () => b.js(`(${row}).querySelector('.badge').textContent`);
+        await b.waitFor(`!window.__stale && !!(${row})`, 15_000, '授权列表');
+        const text = await b.js(`(${row}).innerText`);
+        assert.ok(text.includes(g.name) && text.includes('claude.ai'), text);
+        // 审计身份和批准人不占行，收在名字和批准时间的悬停提示里
+        assert.ok(!text.includes('oauth:'), text);
+        assert.equal(await b.js(`(${row}).querySelector('td strong.tip-text').dataset.tip`), `审计身份：oauth:${g.name}`);
+        assert.match(await b.js(`(${row}).querySelector('td span.tip-text').dataset.tip`), /^批准人：admin/);
+        assert.equal(await badge(), '有效');
+        assert.deepEqual(await labels(), ['吊销']);
+        await b.js(`(${row}).querySelector('.row-actions button').click(); true`);
+        await b.waitFor(`!!document.querySelector('.modal-dialog[role="dialog"] .btn-danger')`, 3000, '吊销确认框');
+        assert.equal((await mcpTool(g.access, 'ssh_list_connections', {})).status, 200, '确认之前不吊销');
+        await b.js(`document.querySelector('.modal-dialog[role="dialog"] .btn-danger').click(); true`);
+        await b.waitFor(`(${row}) && (${row}).querySelector('.badge').textContent === '已吊销'`, 5000, '状态变成已吊销');
+        assert.equal((await mcpTool(g.access, 'ssh_list_connections', {})).status, 401);
+        assert.equal((await tokenPost({ grant_type: 'refresh_token', refresh_token: g.refresh, client_id: OAUTH_CLIENT })).data.error, 'invalid_grant');
+        assert.deepEqual(await labels(), ['删除']);
+        await b.waitFor(`!document.querySelector('.modal-dialog[role="dialog"]')`, 3000, '确认框关掉');
+        await b.js(`(${row}).querySelector('.row-actions button').click(); true`);
+        await b.waitFor(`!!document.querySelector('.modal-dialog[role="dialog"] .btn-danger')`, 3000, '删除确认框');
+        await b.js(`document.querySelector('.modal-dialog[role="dialog"] .btn-danger').click(); true`);
+        await b.waitFor(`!(${row})`, 5000, '删掉的那一行消失');
+        assert.equal(await grantByName(g.name), undefined);
+      } finally {
+        await b.close();
+        await api('DELETE', `/v1/admin/oauth/grants/${g.id}`);
+        await api('POST', `/v1/admin/oauth/grants/${g.id}/purge`);
+      }
+    });
+  } else console.log('  - 跳过 OAuth 授权页和授权列表的浏览器检查（找不到 Chrome，可以用 CHROME_PATH 指定）');
+}
+
 // ---------- 清理 ----------
 for (const name of Object.values(C)) await api('DELETE', `/v1/admin/connections/${encodeURIComponent(name)}`);
 await api('DELETE', `/v1/admin/connections/x-${RUN}`);

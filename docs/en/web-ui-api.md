@@ -194,12 +194,25 @@ Server → Client (binary frames are UTF-8 terminal output; text JSON below):
 ## API tokens
 
 - `GET /v1/admin/tokens`: lists `source: "d1"` (editable/revocable; `lastUsedAt` updated at most once per minute), `source: "secret"` (`API_TOKENS`, read-only, unscoped, null limits), and revoked tokens. Fields: `id, name, prefix, source, createdAt, createdBy, lastUsedAt, revokedAt, connections, commandWhitelist, commandBlacklist, expiresAt, maxUses, useCount` (`connections: null` means all, `[]` means none).
-- `POST /v1/admin/tokens`: `{"name", "connections"?, "commandWhitelist"?, "commandBlacklist"?, "expiresAt"?, "maxUses"?}`. `name`: 1–64 chars, no whitespace/control chars/parentheses/slashes/`@`; cannot be `admin` or `system`, or equal to the display name of an identity alias (409). `expiresAt`: future ms timestamp ≤3,650 days; `maxUses`: 1–1,000,000 (`null`/omitted = unlimited). Returns 201 with one-time plaintext `token` (`cfs_` + 43 chars) and `useCount: 0`. Unrevoked duplicate names return 409 (including expired unrevoked tokens).
+- `POST /v1/admin/tokens`: `{"name", "connections"?, "commandWhitelist"?, "commandBlacklist"?, "expiresAt"?, "maxUses"?}`. `name`: 1–64 chars, no whitespace/control chars/parentheses/slashes/`@`; cannot be `admin` or `system`, start with `oauth:`, or equal the display name of an identity alias (409). `expiresAt`: future ms timestamp ≤3,650 days; `maxUses`: 1–1,000,000 (`null`/omitted = unlimited). Returns 201 with one-time plaintext `token` (`cfs_` + 43 chars) and `useCount: 0`. Unrevoked duplicate names return 409 (including expired unrevoked tokens).
 - `PATCH /v1/admin/tokens/:id`: updates any non-empty subset of `connections`, `commandWhitelist`, `commandBlacklist`, `expiresAt`, `maxUses` (cannot rename or pass `useCount`, clear lists with `[]`). Takes effect on next request; 404 missing, 409 revoked, logged as `token.update`. Changing the scope (any of the three lists) stops the token's running background commands and adds `stoppedJobs` and `jobsNotStopped` (machines that could not be reached) to the response.
 - `DELETE /v1/admin/tokens/:id`: revokes immediately and stops the token's running background commands → `{"ok": true, "stoppedJobs": 0, "jobsNotStopped": 0}` (`jobsNotStopped` counts machines that could not be reached; when non-zero the audit detail says so).
 - `POST /v1/admin/tokens/:id/purge`: deletes a revoked token from the list → `{"ok": true}`, logged as `token.delete`; audit records are kept. 409 if not revoked, 404 if missing.
 
 Scope, expiry, and use caps apply only to `source: "d1"` tokens. Counted operations are all machine actions that log `started`: `exec`, `jobs`, `trust-host`, `upload/prepare`, `download`, `fs/mkdirp`, and MCP `ssh_exec`, `ssh_job_start`, `ssh_read_file`, `ssh_write_file`, `ssh_trust_host`. Listing machines, `whoami`, `fs/stat`, `fs/walk`, `PUT /v1/upload`, `session/close`, `runs`, `jobs/poll`, and `jobs/stop` do not count. Atomic consumption, 403 behavior when exhausted, chunk ownership checks, and anti-probing rules are in [security.md](security.md#token-expiry-and-use-limits).
+
+## OAuth authorizations
+
+Used when a client such as claude.ai connects with OAuth; the flow is in [clients.md](clients.md#claudeai-custom-connectors) and the rules in [security.md](security.md#oauth-authorization). All endpoints below need an admin identity.
+
+The authorization page `GET /oauth/authorize?...` returns the admin UI shell, and the page passes the URL parameters as `request` (camelCase field names, values untouched) for the gateway to validate: `{"clientId", "redirectUri", "responseType", "codeChallenge", "codeChallengeMethod", "state"?, "resource"?, "scope"?}`. A parameter that appears more than once is sent as an array and rejected.
+
+- `POST /v1/admin/oauth/authorize/check`: `{"request"}`. Validates the parameters and fetches the client metadata document; returns `{"client": {"id", "host", "name"}, "redirect": {"uri", "host"}, "resource", "suggestedName", "takenNames"}`. Invalid requests return 400, shown on the page without redirecting back to the client. Read-only, not audited.
+- `POST /v1/admin/oauth/authorize`: `{"request", "grant": {"name", "connections", "expiresAt", "commandWhitelist"?, "commandBlacklist"?}}`. `name`: 1–64 chars, no whitespace/control chars/parentheses/slashes/`@` (the audit identity is `oauth:<name>`, so `admin` and `system` are not reserved as they are for tokens). `connections` and `expiresAt` must be stated, with `null` for no limit; omitting either returns 400. Values follow `POST /v1/admin/tokens`, without `maxUses`. Writes the `oauth.authorize` audit entry first, then creates the authorization and returns 201 `{"id", "name", "redirectTo", "codeExpiresAt"}`; the page navigates to `redirectTo` (the redirect URI with a one-time code, `state`, and `iss`). An unrevoked authorization with the same name (expired ones included), or an existing token, `API_TOKENS` name, or identity alias called `oauth:<name>`, returns 409. An older same-name authorization that never connected is replaced.
+- `POST /v1/admin/oauth/authorize/deny`: `{"request"}`. Logs `oauth.deny` and returns `{"redirectTo"}` (the redirect URI with `error=access_denied`, `state`, and `iss`).
+- `GET /v1/admin/oauth/grants`: lists authorizations, revoked ones included. Fields: `id, name, actor, clientId, clientHost, redirectUri, resource, createdAt, createdBy, activatedAt, expiresAt, lastUsedAt, revokedAt, revokedReason, connections, commandWhitelist, commandBlacklist`. `activatedAt: null` means approved but the client has not exchanged the code yet; `revokedReason` is `admin` (revoked manually) or `code-reuse`, `code-failed`, `refresh-reuse` (revoked automatically, see security.md).
+- `DELETE /v1/admin/oauth/grants/:id`: revokes immediately and stops its running background commands; returns `{"ok": true, "stoppedJobs": 0, "jobsNotStopped": 0}` and logs `oauth.revoke`. 404 if missing or already revoked.
+- `POST /v1/admin/oauth/grants/:id/purge`: deletes a revoked authorization from the list; returns `{"ok": true}` and logs `oauth.delete`. Audit records are untouched. 409 if not revoked, 404 if missing.
 
 ## Audit log
 
@@ -250,7 +263,7 @@ Extra row fields:
 
 Returns ascending terminal child commands (`action: "shell.cmd"`) or all steps of a task. Pass the last row's `id` in `after` to paginate.
 
-Common `action` values: `exec`, `shell`, `run`, `read-file`, `write-file`, `upload.prepare`, `upload`, `download`, `mkdirp`, `walk`, `test`, `probe`, `trust-host`, `session.close`, `conn.create|update|delete`, `key.create|delete|install`, `token.create|update|revoke|delete`, `known-hosts.delete`, `host-ca.add|delete`, `settings.update`, `vpc.update`, `audit.export`, `audit.prune` (`actor: "system"`), `audit.archive.download`, `exec.output.view` (older versions only), `exec.output.prune` (`system`), `exec.output.purge`, `recording.view`, `recording.prune` (`system`).
+Common `action` values: `exec`, `shell`, `run`, `read-file`, `write-file`, `upload.prepare`, `upload`, `download`, `mkdirp`, `walk`, `test`, `probe`, `trust-host`, `session.close`, `conn.create|update|delete`, `key.create|delete|install`, `token.create|update|revoke|delete`, `oauth.authorize|deny|connect|revoke|delete`, `known-hosts.delete`, `host-ca.add|delete`, `settings.update`, `vpc.update`, `audit.export`, `audit.prune` (`actor: "system"`), `audit.archive.download`, `exec.output.view` (older versions only), `exec.output.prune` (`system`), `exec.output.purge`, `recording.view`, `recording.prune` (`system`).
 
 ### Saved command output
 
@@ -360,13 +373,13 @@ Accepts any non-empty subset and returns updated settings, logging one `settings
 | `execOutput` | boolean |
 | `execOutputRetentionDays` | integer 1–3,650 (shared with terminal recordings) |
 | `recording` | boolean (applies to newly opened terminals only) |
-| `actorAliases` | full-replacement array, up to 100 entries: `identity` is an email or `.access` service token ID (≤128 chars, lowercase, unique); `name` is 1–32 chars with no parentheses, slashes, or invisible characters; it cannot be `admin` or `system`, cannot look like an email or service token ID, and a new or renamed one cannot equal a token name (409, case-insensitive); several identities may share one display name. Each add/remove/rename logs one `settings.update` (combined into one entry if >10 changes) |
+| `actorAliases` | full-replacement array, up to 100 entries: `identity` is an email or `.access` service token ID (≤128 chars, lowercase, unique); `name` is 1–32 chars with no parentheses, slashes, or invisible characters; it cannot be `admin` or `system`, cannot start with `oauth:`, cannot look like an email or service token ID, and a new or renamed one cannot equal a token name (409, case-insensitive); several identities may share one display name. Each add/remove/rename logs one `settings.update` (combined into one entry if >10 changes) |
 
 Unknown fields, empty bodies, invalid types, or enabling any R2 toggle without `ARCHIVE` return 400 (disabling is always allowed). The request body is capped at 32 KiB.
 
 ### Scheduled job
 
-`wrangler.jsonc` triggers daily at 19:00 UTC (03:00 Beijing time), using one cutoff timestamp in order: prune expired command outputs (up to 20,000, `exec.output.prune`) → prune expired terminal recordings (up to 20,000 objects, `recording.prune`) → prune expired audit rows and terminal child commands (up to 5,000 rows; archived via `AuditArchiver` DO first when enabled, `audit.prune`). Features never enabled are skipped; disabled features still prune previously saved data.
+`wrangler.jsonc` triggers daily at 19:00 UTC (03:00 Beijing time), using one cutoff timestamp in order: prune expired command outputs (up to 20,000, `exec.output.prune`) → prune expired terminal recordings (up to 20,000 objects, `recording.prune`) → prune expired audit rows and terminal child commands (up to 5,000 rows; archived via `AuditArchiver` DO first when enabled, `audit.prune`). Features never enabled are skipped; disabled features still prune previously saved data. The same run also clears expired OAuth tokens, authorization codes more than a day past expiry, and authorizations approved over a day ago that never connected (not audited); revoked authorizations stay until an admin deletes them.
 
 ## VPC network bindings
 

@@ -66,6 +66,8 @@ export function validateActorAliases(v: unknown, stored = false): ActorAlias[] |
     if (!stored) {
       if (RESERVED_ACTOR_NAMES.includes(actorNameKey(name))) return `显示名不能用 ${name}：这是网关自己的身份名`;
       if (looksLikeIdentity(name)) return `显示名不能是邮箱或服务令牌 ID 的样子: ${name}`;
+      // oauth: 开头的是 OAuth 授权在审计里的身份名（oauth.ts 的 OAUTH_ACTOR_PREFIX）
+      if (actorNameKey(name).startsWith('oauth:')) return `显示名不能以 oauth: 开头: ${name}`;
     }
     if (seen.has(identity)) return `身份重复: ${identity}`;
     seen.add(identity);

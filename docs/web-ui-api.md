@@ -194,12 +194,25 @@
 ## API 令牌
 
 - `GET /v1/admin/tokens`：返回 `source: "d1"`（可改可吊，`lastUsedAt` 每分钟最多更一次）、`source: "secret"`（`API_TOKENS`，只读无范围，期限和次数均 `null`）和已吊销记录。字段：`id, name, prefix, source, createdAt, createdBy, lastUsedAt, revokedAt, connections, commandWhitelist, commandBlacklist, expiresAt, maxUses, useCount`。`connections` 为 `null` 表全部、`[]` 表无。
-- `POST /v1/admin/tokens`：`{"name", "connections"?, "commandWhitelist"?, "commandBlacklist"?, "expiresAt"?, "maxUses"?}`。`name` 1–64 字符无空白/控制字符/括号/斜杠/`@`，不能是 `admin`、`system`，也不能和某条身份别名的显示名相同（409）；`expiresAt` 须在未来且 ≤3650 天；`maxUses` 为 1–1000000 整数；两者传 `null` 或省略为不限。返 201 含一次性明文 `token`（`cfs_` + 43 字符）及 `useCount: 0`。未吊销重名返 409（含已过期未吊销的）。
+- `POST /v1/admin/tokens`：`{"name", "connections"?, "commandWhitelist"?, "commandBlacklist"?, "expiresAt"?, "maxUses"?}`。`name` 1–64 字符无空白/控制字符/括号/斜杠/`@`，不能是 `admin`、`system`，不能以 `oauth:` 开头，也不能和某条身份别名的显示名相同（409）；`expiresAt` 须在未来且 ≤3650 天；`maxUses` 为 1–1000000 整数；两者传 `null` 或省略为不限。返 201 含一次性明文 `token`（`cfs_` + 43 字符）及 `useCount: 0`。未吊销重名返 409（含已过期未吊销的）。
 - `PATCH /v1/admin/tokens/:id`：更新 `connections` / `commandWhitelist` / `commandBlacklist` / `expiresAt` / `maxUses` 任意非空子集（不可改 `name`，传 `useCount` 返 400，清空名单传 `[]`），下次请求生效。不存在 404，已吊销 409，改动记 `token.update`。改了范围（三个名单任一）时停掉这个令牌在跑的后台命令，返回另带 `stoppedJobs` 和 `jobsNotStopped`（没通知到的机器数）。
 - `DELETE /v1/admin/tokens/:id`：立即吊销，并停掉它在跑的后台命令，返 `{"ok": true, "stoppedJobs": 0, "jobsNotStopped": 0}`（`jobsNotStopped` 是没通知到的机器数，不为 0 时审计详情里写明）。
 - `POST /v1/admin/tokens/:id/purge`：删除已吊销的令牌，从列表去掉，返 `{"ok": true}`，记 `token.delete`；审计记录不动。未吊销返 409，不存在返 404。
 
 范围、有效期和次数只约束 `source: "d1"` 令牌。计次覆盖所有先写审计 `started` 的机器操作：`exec`、`jobs`、`trust-host`、`upload/prepare`、`download`、`fs/mkdirp`，以及 MCP 的 `ssh_exec`、`ssh_job_start`、`ssh_read_file`、`ssh_write_file`、`ssh_trust_host`；列机器、`whoami`、`fs/stat`、`fs/walk`、分块 `PUT /v1/upload`、`session/close`、`runs`、`jobs/poll`、`jobs/stop` 不计次。原子扣次、次数用完后的 403、上传分块校验和范围防探测规则见 [security.md](security.md#令牌有效期和次数)。
+
+## OAuth 授权
+
+claude.ai 这类客户端经 OAuth 接入时用，流程见 [clients.md](clients.md#claudeai-自定义连接器)，规则见 [security.md](security.md#oauth-授权)。下面的接口都要管理身份。
+
+授权页 `GET /oauth/authorize?...` 返回管理网页的外壳，页面把地址里的参数放进 `request`（字段名改成驼峰，值不动）交给网关校验：`{"clientId", "redirectUri", "responseType", "codeChallenge", "codeChallengeMethod", "state"?, "resource"?, "scope"?}`。同一个参数出现多次时传数组，网关拒绝。
+
+- `POST /v1/admin/oauth/authorize/check`：`{"request"}`。校验参数并取客户端元数据文档，返回 `{"client": {"id", "host", "name"}, "redirect": {"uri", "host"}, "resource", "suggestedName", "takenNames"}`。不合规返 400，页面上直接显示，不跳回客户端。只读，不记审计。
+- `POST /v1/admin/oauth/authorize`：`{"request", "grant": {"name", "connections", "expiresAt", "commandWhitelist"?, "commandBlacklist"?}}`。`name` 1–64 字符，无空白/控制字符/括号/斜杠/`@`（审计身份是 `oauth:<name>`，所以不像令牌名那样禁用 `admin`、`system`）。`connections` 和 `expiresAt` 必须写明，不限传 `null`，漏传返 400；取值规则同 `POST /v1/admin/tokens`，不支持 `maxUses`。先写审计 `oauth.authorize` 再建授权，返 201 `{"id", "name", "redirectTo", "codeExpiresAt"}`，页面跳到 `redirectTo`（回调地址带一次性授权码、`state` 和 `iss`）。已有未吊销的同名授权（过期了没吊销的也算），或已有令牌、`API_TOKENS` 名字、身份别名叫 `oauth:<name>`，返 409。同名但还没连上的旧授权会被这次替换。
+- `POST /v1/admin/oauth/authorize/deny`：`{"request"}`。记 `oauth.deny`，返 `{"redirectTo"}`（回调地址带 `error=access_denied`、`state` 和 `iss`）。
+- `GET /v1/admin/oauth/grants`：授权列表（含已吊销的）。字段：`id, name, actor, clientId, clientHost, redirectUri, resource, createdAt, createdBy, activatedAt, expiresAt, lastUsedAt, revokedAt, revokedReason, connections, commandWhitelist, commandBlacklist`。`activatedAt` 为 `null` 表示批准了但客户端还没来换令牌；`revokedReason` 为 `admin`（手动吊销）、`code-reuse`、`code-failed` 或 `refresh-reuse`（自动吊销，见 security.md）。
+- `DELETE /v1/admin/oauth/grants/:id`：立即吊销，并停掉它在跑的后台命令，返 `{"ok": true, "stoppedJobs": 0, "jobsNotStopped": 0}`，记 `oauth.revoke`。不存在或已吊销返 404。
+- `POST /v1/admin/oauth/grants/:id/purge`：删除已吊销的授权，从列表去掉，返 `{"ok": true}`，记 `oauth.delete`；审计记录不动。未吊销返 409，不存在返 404。
 
 ## 审计日志
 
@@ -250,7 +263,7 @@
 
 按时间正序取终端会话命令（`action: "shell.cmd"`）或任务全部步骤。超 `limit` 时把上一页末条 `id` 传入 `after` 翻页。
 
-常见 `action`：`exec`、`shell`、`run`、`read-file`、`write-file`、`upload.prepare`、`upload`、`download`、`mkdirp`、`walk`、`test`、`probe`、`trust-host`、`session.close`、`conn.create|update|delete`、`key.create|delete|install`、`token.create|update|revoke|delete`、`known-hosts.delete`、`host-ca.add|delete`、`settings.update`、`vpc.update`、`audit.export`、`audit.prune`（`actor: "system"`）、`audit.archive.download`、`exec.output.view`（旧版本留下的）、`exec.output.prune`（`system`）、`exec.output.purge`、`recording.view`、`recording.prune`（`system`）。
+常见 `action`：`exec`、`shell`、`run`、`read-file`、`write-file`、`upload.prepare`、`upload`、`download`、`mkdirp`、`walk`、`test`、`probe`、`trust-host`、`session.close`、`conn.create|update|delete`、`key.create|delete|install`、`token.create|update|revoke|delete`、`oauth.authorize|deny|connect|revoke|delete`、`known-hosts.delete`、`host-ca.add|delete`、`settings.update`、`vpc.update`、`audit.export`、`audit.prune`（`actor: "system"`）、`audit.archive.download`、`exec.output.view`（旧版本留下的）、`exec.output.prune`（`system`）、`exec.output.purge`、`recording.view`、`recording.prune`（`system`）。
 
 ### 留存的命令输出
 
@@ -360,13 +373,13 @@
 | `execOutput` | 布尔 |
 | `execOutputRetentionDays` | 1–3650 整数（同时管终端录像） |
 | `recording` | 布尔（仅对之后新开终端生效） |
-| `actorAliases` | 整份替换，最多 100 条：`identity` 为邮箱或 `.access` 结尾的服务令牌 ID（≤128 字符，存小写、不重复）；`name` 为 1–32 字符，不含括号、斜杠和不可见字符；不能是 `admin`、`system`，不能是邮箱或服务令牌 ID 的样子，新起或改过的不能和令牌同名（409，不分大小写）；几个身份可以用同一个显示名。每条增删改记一条 `settings.update`，单次超 10 条合记一条 |
+| `actorAliases` | 整份替换，最多 100 条：`identity` 为邮箱或 `.access` 结尾的服务令牌 ID（≤128 字符，存小写、不重复）；`name` 为 1–32 字符，不含括号、斜杠和不可见字符；不能是 `admin`、`system`，不能以 `oauth:` 开头，不能是邮箱或服务令牌 ID 的样子，新起或改过的不能和令牌同名（409，不分大小写）；几个身份可以用同一个显示名。每条增删改记一条 `settings.update`，单次超 10 条合记一条 |
 
 未知字段、空体、类型错，或未配 `ARCHIVE` 却开启任一 R2 开关均返 400（关闭随时允许）。请求体上限 32 KiB。
 
 ### 定时任务
 
-`wrangler.jsonc` 配置每天 UTC 19:00（北京时间 03:00）触发，用同一基准时间依次清理：过期命令输出（最多 20000 份，记 `exec.output.prune`）→ 过期终端录像（最多 20000 对象，记 `recording.prune`）→ 超期审计及终端子记录（最多 5000 条，开归档则由 `AuditArchiver` DO 先写 R2 再删，记 `audit.prune`）。从未开启过留存/录像时跳过对应步骤；停用后旧数据仍照常到期清理。
+`wrangler.jsonc` 配置每天 UTC 19:00（北京时间 03:00）触发，用同一基准时间依次清理：过期命令输出（最多 20000 份，记 `exec.output.prune`）→ 过期终端录像（最多 20000 对象，记 `recording.prune`）→ 超期审计及终端子记录（最多 5000 条，开归档则由 `AuditArchiver` DO 先写 R2 再删，记 `audit.prune`）。从未开启过留存/录像时跳过对应步骤；停用后旧数据仍照常到期清理。同一次任务还会清掉过期的 OAuth 令牌、过期一天以上的授权码、批准后一天都没连上的授权（不记审计）；已吊销的授权不清，留到管理员删除。
 
 ## VPC 网络绑定
 

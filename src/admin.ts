@@ -72,6 +72,7 @@ import { fingerprintOf, isHostKeyType, normalizeFingerprint } from './hostkey';
 import { networkBinding } from './network';
 import type { DraftParams } from './session';
 import { type TokenScope, scopeFromRow } from './scope';
+import { OAUTH_ACTOR_PREFIX } from './oauth';
 import {
   HttpError,
   audited,
@@ -98,7 +99,7 @@ type Log = (e: Omit<AuditEntry, 'actor'>) => void;
 /** 用户名映射一次改动不超过这么多条时，每条各记一条审计 */
 const ALIAS_AUDIT_EACH = 10;
 
-function envTokenNames(env: Env): string[] {
+export function envTokenNames(env: Env): string[] {
   try {
     return Object.keys(JSON.parse(env.API_TOKENS || '{}') as Record<string, unknown>);
   } catch {
@@ -128,7 +129,7 @@ function tokenPublic(r: TokenRow) {
 }
 
 /** 审计里写时间：UTC 的 ISO 格式，去掉毫秒 */
-function isoTime(ms: number): string {
+export function isoTime(ms: number): string {
   return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
@@ -180,8 +181,8 @@ function sameConns(a: string[] | null, b: string[] | null): boolean {
   return a.length === b.length && [...a].sort().join('\n') === [...b].sort().join('\n');
 }
 
-/** 审计里写 token 范围（只写非空限制） */
-function scopeSummary(scope: TokenScope): string {
+/** 审计里写 token 范围（只写非空限制）。OAuth 授权的范围也用它（oauthroute.ts） */
+export function scopeSummary(scope: TokenScope): string {
   const c = scope.connections !== null;
   const w = scope.commandWhitelist.length > 0;
   const b = scope.commandBlacklist.length > 0;
@@ -250,7 +251,7 @@ function updateDetail(before: TokenRow, after: TokenRow): string {
 }
 
 /** 范围里有不存在的机器就拒绝 */
-async function assertConnsExist(env: Env, conns: string[] | null | undefined): Promise<void> {
+export async function assertConnsExist(env: Env, conns: string[] | null | undefined): Promise<void> {
   if (!conns?.length) return;
   const missing = await missingConns(env, conns);
   if (missing.length) throw new HttpError(400, `机器不存在: ${missing.slice(0, 8).join('、')}`);
@@ -879,6 +880,8 @@ export async function adminRoute(
     if (name.includes('/')) throw new HttpError(400, 'token 名不能包含 /');
     // 经单点登录的管理员在审计里就是邮箱，令牌名带 @ 会和他们的身份看成同一个
     if (name.includes('@')) throw new HttpError(400, 'token 名不能包含 @');
+    // oauth: 开头的是 OAuth 授权在审计里的身份名（oauth.ts），令牌不能起成这样冒充它
+    if (actorNameKey(name).startsWith(OAUTH_ACTOR_PREFIX)) throw new HttpError(400, `token 名不能以 ${OAUTH_ACTOR_PREFIX} 开头`);
     if (name === 'admin' || envTokenNames(env).includes(name)) {
       throw new HttpError(409, `名字 ${name} 已被管理 token 或 Worker Secret API_TOKENS 使用`);
     }

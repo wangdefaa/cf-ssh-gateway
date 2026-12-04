@@ -66,6 +66,8 @@ claude mcp add --transport http cf-ssh https://cf-ssh-gateway.<your-subdomain>.w
   --header "Authorization: Bearer <token>"
 ```
 
+claude.ai custom connectors sign in via OAuth; see [docs/en/clients.md](docs/en/clients.md#claudeai-custom-connectors).
+
 To put Cloudflare Access in front of the gateway, see [docs/en/access.md](docs/en/access.md).
 
 ## Architecture

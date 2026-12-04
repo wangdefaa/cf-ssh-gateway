@@ -1,5 +1,5 @@
 import type { Env, Fail } from './env';
-import type { Actor } from './auth';
+import { type Actor, actorSince } from './auth';
 import { badDirectory, validateName } from './policy';
 import {
   type AuditStarted,
@@ -17,6 +17,7 @@ import {
   tokenLimitRow,
 } from './db';
 import { type TokenScope, scopeDenied } from './scope';
+import { grantActive } from './oauth';
 import {
   RUN_IDLE_MS,
   RUN_MAX_MS,
@@ -65,6 +66,7 @@ async function chargeTokenUse(
   actor: Actor,
   e: { action: string; connection?: string; detail?: string; parentId?: number },
 ): Promise<void> {
+  if (actor.oauth) return assertGrantActive(env, ctx, actor, e);
   if (!actor.issued) return;
   const now = Date.now();
   let denied: HttpError;
@@ -75,6 +77,29 @@ async function chargeTokenUse(
     console.error('token use charge failed', e.action, (err as Error)?.message);
     throw new HttpError(503, '令牌使用次数写入失败，已拒绝执行');
   }
+  ctx.waitUntil(audit(env, { actor: actor.name, ...e, outcome: `error ${denied.status}: ${denied.message}` }));
+  throw denied;
+}
+
+/**
+ * OAuth 授权没有次数，但同样在写审计之前再看一次它还有没有效：鉴权之后才吊销或过期的请求到这里拦下。
+ * 读不到状态就拒绝执行（fail-closed）。被拒的这次照常记一条审计
+ */
+async function assertGrantActive(
+  env: Env,
+  ctx: ExecutionContext,
+  actor: Actor,
+  e: { action: string; connection?: string; detail?: string; parentId?: number },
+): Promise<void> {
+  let active: boolean;
+  try {
+    active = await grantActive(env.DB, actor.oauth!.grantId, Date.now());
+  } catch (err) {
+    console.error('oauth grant check failed', e.action, (err as Error)?.message);
+    throw new HttpError(503, 'OAuth 授权状态读取失败，已拒绝执行');
+  }
+  if (active) return;
+  const denied = new HttpError(401, 'token 无效');
   ctx.waitUntil(audit(env, { actor: actor.name, ...e, outcome: `error ${denied.status}: ${denied.message}` }));
   throw denied;
 }
@@ -165,7 +190,7 @@ export async function runParent(
   if (run === undefined) return undefined;
   const now = Date.now();
   const state = await getRunState(env, run);
-  const bad = runRejects(state, actor.name, e.connection, now, actor.issued?.createdAt);
+  const bad = runRejects(state, actor.name, e.connection, now, actorSince(actor));
   if (!bad) return run;
   // 过了自动结束时间还没收尾的，顺手写上汇总
   if (state && state.action === 'run' && runOverdue(state, now)) {
@@ -220,7 +245,7 @@ export async function endRun(
   id: number,
 ): Promise<{ run: number; steps: number; failed: number; denied: number; reason: string; durationMs: number | null }> {
   const state = await getRunState(env, id);
-  const since = actor.issued?.createdAt;
+  const since = actorSince(actor);
   if (!state || state.action !== 'run' || state.actor !== actor.name || (since !== undefined && state.ts < since)) {
     throw new HttpError(404, '任务不存在，或者不是这个身份开的');
   }

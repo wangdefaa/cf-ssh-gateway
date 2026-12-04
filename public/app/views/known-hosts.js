@@ -100,7 +100,7 @@ export function renderKnownHosts(container, ctx) {
   );
 
   function renderCas() {
-    if (!cas.length) return renderEmpty(t('还没有登记主机 CA'), null, null, 'shield');
+    if (!cas.length) return renderEmpty(t('还没有登记主机 CA'), null, null, 'certificate');
     return h(
       'div',
       { class: 'table-wrap' },

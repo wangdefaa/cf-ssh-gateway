@@ -53,3 +53,21 @@ claude mcp add --transport http cf-ssh https://<网关域名>/mcp \
   --header "CF-Access-Client-Id: <Client ID>" \
   --header "CF-Access-Client-Secret: <Client Secret>"
 ```
+
+## claude.ai 的 OAuth
+
+claude.ai 连接器用 OAuth 登录（见 [clients.md](clients.md#claudeai-自定义连接器)）。它的服务器来取发现文档、换令牌时，带不了 Access 凭据，所以这三个地址要单独放行。
+
+再建一个「自托管和私有」应用，目标只填下面三个路径，策略动作选「绕过」，对象选「所有人」：
+
+```text
+<网关域名>/.well-known/oauth-protected-resource
+<网关域名>/.well-known/oauth-authorization-server
+<网关域名>/oauth/token
+```
+
+- 路径更具体的应用优先，原来那个应用不用动。第一个路径同时覆盖 `/.well-known/oauth-protected-resource/mcp`。
+- 这三个地址只给出公开的元数据，或用授权码、刷新令牌换令牌，网关自己校验（见 [security.md](security.md#oauth-授权)），Worker 也不对它们验 Access JWT。
+- 别的都不放行：`/mcp`、授权页 `/oauth/authorize`、管理页和 `/v1` 仍在 Access 后面。连接器在 Request headers 里带 `cf-access-client-id` 和 `cf-access-client-secret` 过 Access，再用 OAuth 换来的令牌进网关；授权页由你在浏览器里过 Access 登录后打开。
+- 连接器里的服务令牌是全组织共用的，它只管过 Access 这一层。没有你批准的 OAuth 授权，过了 Access 也只会收到 401。给连接器单独建一个服务令牌，不要和 CLI 共用，要收回时可以单独吊销。
+- 配好后从外面试一下：`curl -i https://<网关域名>/.well-known/oauth-protected-resource/mcp` 应当直接返回 JSON；返回登录页或 401 说明这个路径没放行，把它也加进绕过应用。

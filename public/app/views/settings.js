@@ -1293,7 +1293,7 @@ export function renderSettings(container, ctx) {
               ),
             ),
           )
-        : renderEmpty(t('还没有身份别名'), null, null, 'token'),
+        : renderEmpty(t('还没有身份别名'), null, null, 'idcard'),
     );
   }
 

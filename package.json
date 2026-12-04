@@ -12,7 +12,7 @@
     "test:e2e": "node test/e2e.mjs",
     "test:e2e:ui": "node test/e2e-ui.mjs",
     "test:ui-lint": "node test/ui-lint.mjs",
-    "test:unit": "node test/unit-audit.mjs && node test/unit-audit-export.mjs && node test/unit-archive.mjs && node test/unit-execout.mjs && node test/unit-recording.mjs && node test/unit-overview.mjs && node test/unit-run.mjs && node test/unit-run-replay.mjs && node test/unit-ansi.mjs && node test/unit-jobbuf.mjs && node test/unit-sshcert.mjs && node test/unit-algorithms.mjs && node test/unit-ssh2.mjs && node test/unit-sysinfo.mjs && node test/unit-access.mjs && node test/unit-aliases.mjs && node test/unit-scope.mjs && node test/unit-privilege.mjs && node test/unit-cli.mjs && node test/unit-i18n.mjs && node test/unit-network.mjs && node test/unit-vpc.mjs"
+    "test:unit": "node test/unit-audit.mjs && node test/unit-audit-export.mjs && node test/unit-archive.mjs && node test/unit-execout.mjs && node test/unit-recording.mjs && node test/unit-overview.mjs && node test/unit-run.mjs && node test/unit-run-replay.mjs && node test/unit-ansi.mjs && node test/unit-jobbuf.mjs && node test/unit-sshcert.mjs && node test/unit-algorithms.mjs && node test/unit-ssh2.mjs && node test/unit-sysinfo.mjs && node test/unit-access.mjs && node test/unit-aliases.mjs && node test/unit-scope.mjs && node test/unit-oauth.mjs && node test/unit-privilege.mjs && node test/unit-cli.mjs && node test/unit-i18n.mjs && node test/unit-network.mjs && node test/unit-vpc.mjs"
   },
   "type": "module",
   "dependencies": {

@@ -10,7 +10,7 @@ Requires Node.js 22+, Python 3.8+ (for `cfssh`), and Docker (test sshd).
 npm install
 ./test/sshd/up.sh            # starts test sshd on 127.0.0.1:2222 and generates test keys
 npm run db:migrate:local
-./test/dev-setup.sh          # creates .dev.vars and test/fixtures/{client,admin}.json
+./test/dev-setup.sh          # creates .dev.vars and test/fixtures/{client,admin}.json; with an existing .dev.vars it only adds a missing OAUTH_CIMD_FIXTURE
 npm run dev                  # http://127.0.0.1:8787/
 ```
 
@@ -34,9 +34,9 @@ CLI tests call `python3` by default; test another interpreter with `CFSSH_PYTHON
 
 | Path | Contents |
 |---|---|
-| `src/` | Worker and DOs: router/cron (`index.ts`), auth/Access (`auth.ts`, `access.ts`), admin/settings/identity aliases/overview (`admin.ts`, `settings.ts`, `aliases.ts`, `overview.ts`), `SshSession` (`session.ts`, `shell.ts`, `sftp.ts`, `jobbuf.ts`), MCP (`mcp.ts`), policy/privilege/crypto/algorithms/certs/sysinfo (`policy.ts`, `scope.ts`, `privilege.ts`, `crypto.ts`, `algorithms.ts`, `sshcert.ts`, `sysinfo.ts`), audit/redaction/archiving/output/recording/tasks (`redact.ts`, `termaudit.ts`, `archive.ts`, `archiver.ts`, `execout.ts`, `execstore.ts`, `recording.ts`, `recstore.ts`, `run.ts`), VPC bindings & Cloudflare API (`network.ts`, `cfapi.ts`, `vpc.ts`, `vpcroute.ts`) |
+| `src/` | Worker and DOs: router/cron (`index.ts`), auth/Access (`auth.ts`, `access.ts`), admin/settings/identity aliases/overview (`admin.ts`, `settings.ts`, `aliases.ts`, `overview.ts`), `SshSession` (`session.ts`, `shell.ts`, `sftp.ts`, `jobbuf.ts`), MCP (`mcp.ts`), OAuth authorization (`oauth.ts`, `oauthroute.ts`), policy/privilege/crypto/algorithms/certs/sysinfo (`policy.ts`, `scope.ts`, `privilege.ts`, `crypto.ts`, `algorithms.ts`, `sshcert.ts`, `sysinfo.ts`), audit/redaction/archiving/output/recording/tasks (`redact.ts`, `termaudit.ts`, `archive.ts`, `archiver.ts`, `execout.ts`, `execstore.ts`, `recording.ts`, `recstore.ts`, `run.ts`), VPC bindings & Cloudflare API (`network.ts`, `cfapi.ts`, `vpc.ts`, `vpcroute.ts`) |
 | `public/` | Plain ES-module admin UI, no build step. Views live in `app/views/` (one file per page). Shared modules in `app/`: `dom.js` (DOM helpers & widgets), `motion.js` (animation helpers), `ledger.js` / `audit-book.js` / `audit-export.js` / `actor.js` / `aliases.js` (audit UI & export, identity display names), `exec-output.js` (saved output viewer), `replay.js` / `run-replay.js` / `run-script.js` (recording & task replay), `term-theme.js` / `csi-guard.js` (terminal theme & CSI clamping), `os-icons.js` (distro icons) |
-| `migrations/` | Numbered D1 migrations, append-only (latest: `0013_certs.sql`) |
+| `migrations/` | Numbered D1 migrations, append-only (latest: `0014_oauth.sql`) |
 | `skills/cf-ssh-gateway/` | Agent Skill: `SKILL.md` and `scripts/cfssh.py` |
 | `vendor/ssh2/` | ssh2 maintained in-tree (based on 1.17.0, adding OpenSSH certificates, post-quantum key exchange, SFTP disconnect callback fixes, hostkeys compatibility, and selected upstream fixes); provenance and changes in its `README.md` |
 | `test/` | Unit tests (`unit-*.mjs`), e2e (`e2e.mjs`, `e2e-ui.mjs`), `ui-lint.mjs`, and test `sshd/` |
@@ -60,6 +60,13 @@ CLI tests call `python3` by default; test another interpreter with `CFSSH_PYTHON
 - Algorithm preferences and cert handling: offered algorithms and order live in `algorithms.ts` and `hostkey.ts` (rationale in [security.md](security.md#ssh-algorithms)). User certs wrap the ephemeral private key via `certifiedKey` (overriding `type` and `getPublicSSH()` only) and pass it through `authHandler`; parsing, verification, and signing live in `sshcert.ts`, cross-checked against local `ssh-keygen` in unit tests.
 - Privilege escalation lives in pure functions in `privilege.ts`. Each web terminal tab holds its own connection and pauses remote reads above 8 MiB of buffered send data.
 
+### OAuth
+
+- Protocol and storage live in `oauth.ts`, which has no runtime imports: `unit-oauth.mjs` loads it directly and runs the real migration on `node:sqlite` as D1. The HTTP entry points are in `oauthroute.ts`; the authorization page is `public/app/views/authorize.js` (`main.js` enters a standalone page on the path `/oauth/authorize`, without the sidebar).
+- Authorization codes and refresh tokens are both claimed with one conditional `UPDATE … WHERE used_at IS NULL RETURNING`; the loser is treated as reuse and the authorization is revoked. That UPDATE and the inserts issuing the new tokens share one `batch` (a transaction), with the inserts conditioned on the UPDATE having changed a row (`consumeAndIssue`). SHA-256 only, and the token endpoint never enters a DO.
+- claude.ai's client metadata document is unreachable in local dev: `OAUTH_CIMD_FIXTURE` in `.dev.vars` holds a copy of the document instead of fetching it. It only applies to requests on a loopback address, and the `client_id` and redirect URI allowlists are not relaxed. Do not set it in production.
+- The Worker serves the authorization page by fetching the `/` asset and dropping `Cross-Origin-Opener-Policy`; without a CSP carrying `frame-ancestors 'none'` it returns 500 instead of the page.
+
 ### Languages
 
 - Write Chinese directly in UI code via `t('添加机器')` / `t('已删除 {n} 条', { n })`, with English in `public/app/locales/en.js` (plurals as `{ one, other }`). Preference is stored in `localStorage` under `cfssh.lang`. Language switches re-render in place without reloading or dropping open terminals, so call `t()` at render time rather than caching at module top level. Help page prose is maintained in both languages separately.
@@ -72,7 +79,7 @@ CLI tests call `python3` by default; test another interpreter with `CFSSH_PYTHON
   - Durations: `--t1` 120ms (press/color), `--t2` 200ms (expand/fade), `--t3` 260ms (modals/blocks), `--t-out` 140ms (exit), `--t-move` (sliders), `--t-hl` 1400ms (highlight fade), `--stagger` 24ms.
   - Curves: `--ease-out` (alias `--ease`), `--ease-in`, `--ease-move`, `--spring` (`linear()` spring falling back to `--ease-move`).
   - Delays: `--busy-delay` 200ms, `--busy-min` 400ms, `--tip-delay` / `--tip-warm`.
-- Conventions: use `busyAfter` for request buttons and `await done()` before closing modals or showing errors; use `alertSlot` (keep old errors visible while loading); put long hints in `infoTip(content)` ⓘ while keeping safety warnings visible and disabled options visible with `data-tip`; put collapsed spacing on `.collapse-inner` pseudo-elements; load tables with `loadInto` + `data-row-key` (`{ mark: false }` on pagination/filter changes, `{ enter: true }` to replay the entrance, e.g. switching the overview time range); add `.is-leaving`/`.is-closing` and remove after `afterAnimations(el)`; prefer `@starting-style` for entrances and clear one-shot animation classes on finish; use `withViewTransition(update, kind)` with synchronous view swaps (`navigateNow`).
+- Conventions: use `busyAfter` for request buttons and `await done()` before closing modals or showing errors; use `alertSlot` (keep old errors visible while loading); put long hints in `infoTip(content)` ⓘ while keeping safety warnings visible and disabled options visible with `data-tip`; secondary details in tables can go behind dotted-underlined text (`.tip-text` with `data-tip` and `tabindex="0"`, shown on hover or tap); put collapsed spacing on `.collapse-inner` pseudo-elements; load tables with `loadInto` + `data-row-key` (`{ mark: false }` on pagination/filter changes, `{ enter: true }` to replay the entrance, e.g. switching the overview time range); add `.is-leaving`/`.is-closing` and remove after `afterAnimations(el)`; prefer `@starting-style` for entrances and clear one-shot animation classes on finish; use `withViewTransition(update, kind)` with synchronous view swaps (`navigateNow`).
 - `prefers-reduced-motion`: strip movement and scale while keeping opacity and color fades. Any new keyframe with motion needs a matching opacity-only override in `app.css`.
 - The terminal page adds/removes tabs per session and calls `fit` once after status bar transitions finish so the remote only gets one resize.
 

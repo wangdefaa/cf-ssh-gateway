@@ -53,3 +53,21 @@ claude mcp add --transport http cf-ssh https://<gateway-domain>/mcp \
   --header "CF-Access-Client-Id: <Client ID>" \
   --header "CF-Access-Client-Secret: <Client Secret>"
 ```
+
+## OAuth for claude.ai
+
+claude.ai connectors sign in with OAuth (see [clients.md](clients.md#claudeai-custom-connectors)). When Anthropic's servers fetch the discovery documents and exchange tokens they cannot carry Access credentials, so these three URLs need their own rule.
+
+Create one more Self-hosted application whose target is only the three paths below, with policy action Bypass and selector Everyone:
+
+```text
+<gateway-domain>/.well-known/oauth-protected-resource
+<gateway-domain>/.well-known/oauth-authorization-server
+<gateway-domain>/oauth/token
+```
+
+- The application with the more specific path wins, so the original application stays as it is. The first path also covers `/.well-known/oauth-protected-resource/mcp`.
+- These three URLs only serve public metadata, or exchange an authorization code or refresh token for tokens, which the gateway verifies itself (see [security.md](security.md#oauth-authorization)); the Worker does not check an Access JWT on them either.
+- Nothing else is let through: `/mcp`, the authorization page `/oauth/authorize`, the admin UI, and `/v1` stay behind Access. The connector passes Access with `cf-access-client-id` and `cf-access-client-secret` under Request headers, then enters the gateway with the token it got through OAuth; you open the authorization page in your browser after the Access login.
+- The service token in the connector is shared by the whole organization and only gets requests past Access. Without an OAuth authorization you approved, a request that passes Access still gets a 401. Create a separate service token for the connector rather than sharing the CLI's, so it can be revoked on its own.
+- After setup, check from outside: `curl -i https://<gateway-domain>/.well-known/oauth-protected-resource/mcp` should return JSON directly; a login page or 401 means that path is not bypassed, so add it to the Bypass application too.

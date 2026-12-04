@@ -36,7 +36,7 @@ const RULES: Rule[] = [
   [/\b((?:set-)?cookie\s*:\s*)([^'"\n]+)/gi, (m, pre, v) => (SUBST.test(v) ? m : `${pre}${MASK}`)],
   // 常见 token 格式，保留可辨认的前缀
   [
-    /\b(gh[pousr]_|github_pat_|glpat-|xox[abposr]-|sk-ant-|sk-|[rsp]k_(?:live|test)_|npm_|cfs_|AKIA|ASIA|AIza|ya29\.)[A-Za-z0-9_-]{12,}/g,
+    /\b(gh[pousr]_|github_pat_|glpat-|xox[abposr]-|sk-ant-|sk-|[rsp]k_(?:live|test)_|npm_|cf[socr]_|AKIA|ASIA|AIza|ya29\.)[A-Za-z0-9_-]{12,}/g,
     (_m, pre) => `${pre}${MASK}`,
   ],
   [/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/g, () => `eyJ${MASK}`],

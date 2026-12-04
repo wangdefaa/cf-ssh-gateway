@@ -8,6 +8,7 @@ import { onLangChange, t } from './i18n.js';
 import { langButtons } from './lang-switch.js';
 import { afterAnimations, cssMs, withViewTransition } from './motion.js';
 import { renderAudit } from './views/audit.js';
+import { renderAuthorize } from './views/authorize.js';
 import { renderHelp } from './views/help.js';
 import { renderSettings } from './views/settings.js';
 import { renderKeys } from './views/keys.js';
@@ -21,6 +22,10 @@ import { terminalManager } from './views/terminal.js';
 import { renderTokens } from './views/tokens.js';
 
 const appRoot = document.getElementById('app');
+
+// OAuth 授权页：网关在 /oauth/authorize 这个地址返回的也是这份页面（见 src/oauthroute.ts 的 authorizePage）。
+// 这时只有登录页和授权页两个画面，授权请求的参数在查询串里，不带侧栏
+const AUTHORIZE_MODE = location.pathname === '/oauth/authorize';
 
 let currentUser = null;
 let shellMounted = false;
@@ -65,6 +70,7 @@ function parseRoute(rawHash) {
   const query = new URLSearchParams(rawQuery);
 
   if (path === '/login') return { name: 'login', nav: '', params: {}, query };
+  if (AUTHORIZE_MODE) return { name: 'authorize', nav: '', params: {}, query: new URLSearchParams(location.search) };
   if (path === '/overview') return { name: 'overview', nav: 'overview', params: {}, query };
   if (path === '/machines') return { name: 'machines', nav: 'machines', params: {}, query };
   if (path === '/machines/new') return { name: 'machine-new', nav: 'machines', params: {}, query };
@@ -653,6 +659,13 @@ function dispatchRoute() {
   // 已登录访问登录页则回到默认页
   if (route.name === 'login') {
     location.hash = '#/overview';
+    return;
+  }
+
+  if (route.name === 'authorize') {
+    unmountShell();
+    const cleanup = renderAuthorize(appRoot, createContext(route, seq));
+    currentCleanup = typeof cleanup === 'function' ? cleanup : null;
     return;
   }
 

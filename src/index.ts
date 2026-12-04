@@ -1,5 +1,5 @@
 import type { Env } from './env';
-import { authenticate, checkAccess, type Actor } from './auth';
+import { actorSince, authenticate, checkAccess, type Actor } from './auth';
 import {
   ConnConflictError,
   InputError,
@@ -34,6 +34,8 @@ import { listNetworks } from './network';
 import { filterByScope, scopeDenied } from './scope';
 import { isHostKeyType, normalizeFingerprint } from './hostkey';
 import { handleMcp } from './mcp';
+import { AUTHORIZE_PATH, cleanupOAuth } from './oauth';
+import { authorizePage, oauthAdminRoute, oauthPublicRoute } from './oauthroute';
 import { adminRoute, testWithSysinfo } from './admin';
 import { sysinfoFromColumn } from './sysinfo';
 import { hostMatches } from './sshcert';
@@ -126,12 +128,12 @@ function connAuditDetail(input: {
 }
 
 /**
- * 审计 detail 是网关自己写的说明才翻译：机器、密钥、令牌、设置、审计、VPC 网络绑定、测试连接、探测、终端、登记指纹
+ * 审计 detail 是网关自己写的说明才翻译：机器、密钥、令牌、OAuth 授权、设置、审计、VPC 网络绑定、测试连接、探测、终端、登记指纹
  * （登记指纹的 detail 只有公钥类型、地址和指纹，都校验过）。
  * 命令、路径这类用户内容（exec、read-file、write-file、upload、download、mkdirp、walk、shell.cmd 等）原样返回：
  * 翻译模板会改写里面的中文标点，英文界面不能改用户的命令。新加的动作默认不翻译。
  */
-const GATEWAY_DETAIL_PREFIXES = ['conn.', 'key.', 'token.', 'settings.', 'audit.', 'known-hosts.', 'host-ca.', 'vpc.'];
+const GATEWAY_DETAIL_PREFIXES = ['conn.', 'key.', 'token.', 'oauth.', 'settings.', 'audit.', 'known-hosts.', 'host-ca.', 'vpc.'];
 const GATEWAY_DETAIL_ACTIONS = new Set([
   'shell',
   'test',
@@ -340,7 +342,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, actor: Actor
         connection: connParam(b.connection),
         scope: scopeOf(actor),
         owner: actor.name,
-        ownerSince: actor.issued?.createdAt,
+        ownerSince: actorSince(actor),
         job: jobParam(b.job),
         stdoutOffset: optInt(b.stdoutOffset, 'stdoutOffset', 0, Number.MAX_SAFE_INTEGER) ?? 0,
         stderrOffset: optInt(b.stderrOffset, 'stderrOffset', 0, Number.MAX_SAFE_INTEGER) ?? 0,
@@ -356,7 +358,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, actor: Actor
         connection: connParam(b.connection),
         scope: scopeOf(actor),
         owner: actor.name,
-        ownerSince: actor.issued?.createdAt,
+        ownerSince: actorSince(actor),
         job: jobParam(b.job),
       };
       const r = await stubFor(env, p.connection).stopJob(p);
@@ -425,7 +427,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, actor: Actor
       // 是同一个身份在这台机器上开的、还没过最长时间的任务就挂上，不是就记成单独的一条（读不到任务也一样）
       if (!r.ok || p.final) {
         const st = run === undefined ? null : await getRunState(env, run).catch(() => null);
-        const since = actor.issued?.createdAt;
+        const since = actorSince(actor);
         const parentId =
           st &&
           st.action === 'run' &&
@@ -816,6 +818,12 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, actor: Actor
       return Response.json({ ok: true });
     }
 
+    // OAuth 授权：授权页的批准和拒绝、授权列表、吊销（oauthroute.ts）
+    if (url.pathname.startsWith('/v1/admin/oauth/')) {
+      const r = await oauthAdminRoute(req, env, ctx, actor, url, log);
+      if (r) return r;
+    }
+
     const r = await adminRoute(req, env, ctx, actor, url, log);
     if (r) return r;
   }
@@ -845,10 +853,15 @@ async function sysinfoAfterSave(env: Env, ctx: ExecutionContext, actor: Actor, n
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
+    // OAuth 的两份发现文档和令牌接口：不经下面的 Access 校验和令牌鉴权（原因见 oauthPublicRoute）
+    const oauthPublic = await oauthPublicRoute(req, env, ctx, url);
+    if (oauthPublic) return oauthPublic;
     if (!url.pathname.startsWith('/v1/') && url.pathname !== '/mcp') {
       // 管理网页的静态资源：配置了 Access 时同样要求 Access 凭证，workers.dev 绕过 Access 也拿不到页面
       const access = await checkAccess(req, env);
       if (access instanceof Response) return localizeResponse(access, reqLang(req, url));
+      // OAuth 授权页也是管理网页的一部分，同样在 Access 后面；批准要管理身份（/v1/admin/oauth/…）
+      if (url.pathname === AUTHORIZE_PATH) return authorizePage(req, env);
       return env.ASSETS.fetch(req);
     }
     // 管理网页切到英文时带 X-CFSSH-Lang: en，报错在这里统一翻译；MCP 不翻
@@ -883,6 +896,7 @@ export default {
         await runExecOutputRetention(env, now).catch((e) => console.error('exec output retention failed', (e as Error)?.message));
         await runRecordingRetention(env, now).catch((e) => console.error('recording retention failed', (e as Error)?.message));
         await runAuditRetention(env, now).catch((e) => console.error('audit retention failed', (e as Error)?.message));
+        await cleanupOAuth(env.DB, now).catch((e) => console.error('oauth cleanup failed', (e as Error)?.message));
         // 没人结束、也没人再看的任务：过了自动结束时间的写上汇总（最长 4 小时，往前看三天够了）
         await finishOverdueRuns(env, now, { since: now - 3 * 86_400_000 }).catch((e) =>
           console.error('run sweep failed', (e as Error)?.message),

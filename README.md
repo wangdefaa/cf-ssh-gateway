@@ -66,6 +66,8 @@ claude mcp add --transport http cf-ssh https://cf-ssh-gateway.<你的子域>.wor
   --header "Authorization: Bearer <令牌>"
 ```
 
+claude.ai 自定义连接器支持 OAuth 授权登录，配置见 [docs/clients.md](docs/clients.md#claudeai-自定义连接器)。
+
 想在网关前面套一层 Cloudflare Access 登录保护，看 [docs/access.md](docs/access.md)。
 
 ## 架构

@@ -156,6 +156,25 @@ const ICONS = {
   playOn: [['path', { d: 'm7.75 5.5 10.5 6.5-10.5 6.5z', fill: 'currentColor' }]],
   pause: [['path', { d: 'M8.5 5.75v12.5M15.5 5.75v12.5', 'stroke-width': '2.5' }]],
   shield: [['path', { d: 'M4.75 9V4.75H9M15 4.75h4.25V9M19.25 15v4.25H15M9 19.25H4.75V15M8 12h8' }]],
+  // 授权：盾牌里一个对勾（OAuth 授权）
+  grant: [
+    ['path', { d: 'M12 3.75 19.25 6.5V12c0 3.6-2.6 6.4-7.25 8.25C7.35 18.4 4.75 15.6 4.75 12V6.5z' }],
+    ['path', { d: 'm8.75 11.75 2.25 2.25 4.25-4.5' }],
+  ],
+  // 证书：一张纸，右下角盖着带飘带的印（主机 CA）
+  certificate: [
+    ['path', { d: 'M12 16.25H3.75V4.75h16.5v6' }],
+    ['path', { d: 'M7 8.5h7M7 12h3.5' }],
+    ['circle', { cx: '16.75', cy: '14.5', r: '2.5' }],
+    ['path', { d: 'M15 17v3.5l1.75-1.25 1.75 1.25V17' }],
+  ],
+  // 名片：左边人像，右边两行名字（身份别名）
+  idcard: [
+    ['rect', { x: '3.75', y: '5.75', width: '16.5', height: '12.5' }],
+    ['circle', { cx: '8.75', cy: '10.25', r: '1.5' }],
+    ['path', { d: 'M6.25 15.25c0-1.5 1.1-2.5 2.5-2.5s2.5 1 2.5 2.5' }],
+    ['path', { d: 'M14 10.25h3.5M14 13.75h2.25' }],
+  ],
   plus: [['path', { d: 'M12 5v14M5 12h14' }]],
   chevron: [['path', { d: 'm7.5 10 4.5 4.5 4.5-4.5' }]],
   book: [['path', { d: 'M12 6.75c-1.9-1.3-4.4-2-7.25-2v13c2.85 0 5.35.7 7.25 2 1.9-1.3 4.4-2 7.25-2v-13c-2.85 0-5.35.7-7.25 2zM12 6.75v13' }]],
@@ -289,7 +308,7 @@ export function iconButton(icon, label, onClick, { tone = '', size = 16, bordere
 // 悬停提示：所有带 data-tip 的元素和说明图标（infoTip）共用一个提示框。
 // 鼠标第一次停上去要等 --tip-delay 才出现，免得扫过一排按钮时连着闪；
 // 提示刚消失（--tip-warm 以内）又移到旁边的按钮，就立刻出现、不播动画。键盘聚焦不用等。
-// 说明图标还能点一下打开、再点一下收起（手机上没有悬停），Esc 也能收起。
+// 说明图标和带虚线的说明文字（.tip-text）还能点一下打开、再点一下收起（手机上没有悬停），Esc 也能收起。
 const TIP_ID = 'cfssh-tip';
 const TIP_SELECTOR = '[data-tip], .info-tip';
 let tipEl = null;
@@ -372,7 +391,7 @@ export function initTooltips() {
   initTooltips.done = true;
   const hoverable = window.matchMedia('(hover: hover)');
   const tipOf = (e) => (e.target instanceof Element ? e.target.closest(TIP_SELECTOR) : null);
-  const infoOf = (e) => (e.target instanceof Element ? e.target.closest('.info-tip') : null);
+  const infoOf = (e) => (e.target instanceof Element ? e.target.closest('.info-tip, .tip-text') : null);
   document.addEventListener('mouseover', (e) => {
     if (!hoverable.matches) return;
     const t = tipOf(e);

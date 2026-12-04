@@ -1,7 +1,18 @@
-// API Token 管理页：查看、签发（仅展示一次明文）、修改范围（能访问的机器、命令黑白名单）、有效期和次数上限、吊销
+// API Token 管理页：查看、签发（仅展示一次明文）、修改范围（能访问的机器、命令黑白名单）、有效期和次数上限、吊销。
+// 页面下半是 OAuth 授权（claude.ai 这类客户端经授权页连上来的）：查看、吊销
 
-import { actorLabel } from '../actor.js';
-import { createToken, deleteToken, listConnections, listTokens, revokeToken, updateToken } from '../api.js';
+import { actorLabel, actorText } from '../actor.js';
+import {
+  createToken,
+  deleteOAuthGrant,
+  deleteToken,
+  listConnections,
+  listOAuthGrants,
+  listTokens,
+  revokeOAuthGrant,
+  revokeToken,
+  updateToken,
+} from '../api.js';
 import {
   alertSlot,
   appendCommonBlacklist,
@@ -24,18 +35,19 @@ import {
   svgIcon,
   tagList,
   toast,
+  withTip,
 } from '../dom.js';
 import { locale, t } from '../i18n.js';
 
-const INVALID_TOKEN_NAME_RE = /[\u0000-\u001f\u007f\s()/@]/;
+export const INVALID_TOKEN_NAME_RE = /[\u0000-\u001f\u007f\s()/@]/;
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
-const DAY = 24 * HOUR;
+export const DAY = 24 * HOUR;
 /** 和网关一致：有效期最长 3650 天，次数上限 1–1000000 */
-const MAX_TTL_DAYS = 3650;
+export const MAX_TTL_DAYS = 3650;
 const MAX_USES = 1_000_000;
-const EXPIRY_PRESETS = { '1d': DAY, '7d': 7 * DAY, '30d': 30 * DAY, '90d': 90 * DAY };
+export const EXPIRY_PRESETS = { '1d': DAY, '7d': 7 * DAY, '30d': 30 * DAY, '90d': 90 * DAY };
 
 /** 令牌现在的状态：已吊销 > 已过期 > 次数已用完 > 有效 */
 function tokenState(tok, now = Date.now()) {
@@ -46,7 +58,7 @@ function tokenState(tok, now = Date.now()) {
 }
 
 /** 相对时间：3 天后、2 小时前（按界面语言） */
-function relTime(ts, now = Date.now()) {
+export function relTime(ts, now = Date.now()) {
   const diff = ts - now;
   const abs = Math.abs(diff);
   let rtf;
@@ -68,7 +80,7 @@ function relTime(ts, now = Date.now()) {
 }
 
 /** 毫秒转 datetime-local 的值（本地时间，精确到分钟） */
-function toLocalInput(ms) {
+export function toLocalInput(ms) {
   const d = new Date(ms);
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
@@ -102,14 +114,14 @@ function renderUsage(tok) {
   return h('span', { class: ['mono', used >= tok.maxUses ? 'token-usage-full' : ''] }, `${used} / ${tok.maxUses}`);
 }
 
-function parseRegexLines(text) {
+export function parseRegexLines(text) {
   return text
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
 }
 
-function validateRegexLines(lines) {
+export function validateRegexLines(lines) {
   for (let i = 0; i < lines.length; i++) {
     try {
       new RegExp(lines[i]);
@@ -156,7 +168,7 @@ export function renderTokens(container, ctx) {
   const paging = pageState();
   const listWrap = h('div', null);
 
-  const refreshBtn = iconButton('refresh', t('刷新'), () => loadTokens(), { bordered: true });
+  const refreshBtn = iconButton('refresh', t('刷新'), () => Promise.all([loadTokens(), loadGrants()]), { bordered: true });
 
   const createBtn = h(
     'button',
@@ -241,7 +253,7 @@ export function renderTokens(container, ctx) {
             t('Authorization 请求头（claude.ai）'),
             infoTip(
               t(
-                'claude.ai 自定义连接器选 No sign-in，在 Request headers 添加 authorization 并整串粘贴（先敲 Bearer 再粘令牌，空格会被吞掉）。套了 Access 再加 cf-access-client-id 和 cf-access-client-secret。',
+                '只适合个人账号：claude.ai 自定义连接器选 No sign-in，在 Request headers 添加 authorization 并整串粘贴（先敲 Bearer 再粘令牌，空格会被吞掉）。Team / Enterprise 组织里请求头全组织共用，成员都能用这个令牌，要改用 OAuth（见说明页）。',
               ),
             ),
           ),
@@ -745,7 +757,7 @@ export function renderTokens(container, ctx) {
   async function handleRevoke(tok) {
     await confirmModal({
       title: t('吊销 {name}', { name: tok.name }),
-      message: t('立即生效，用它的命令行和 MCP 会被拒绝。'),
+      message: t('立即生效，用它的命令行和 MCP 会被拒绝，它开的后台命令会被停掉。'),
       confirmText: t('确认吊销'),
       danger: true,
       onConfirm: async () => {
@@ -897,6 +909,159 @@ export function renderTokens(container, ctx) {
     if (nav) listWrap.appendChild(nav);
   }
 
+  // ---- OAuth 授权：每批准一次有一条，可以吊销；吊销后的可以从列表删掉 ----
+  let grants = [];
+  const grantsWrap = h('div', null);
+  container.appendChild(
+    h(
+      'section',
+      { class: 'card oauth-card' },
+      h(
+        'div',
+        { class: 'card-header' },
+        withTip(
+          h('h2', { class: 'card-title' }, t('OAuth 授权')),
+          t('claude.ai 这类客户端点 Connect 时会打开网关的授权页，管理员批准一次就多一条。范围在批准时定，要改就吊销后重新连接。'),
+        ),
+      ),
+      grantsWrap,
+    ),
+  );
+
+  /** 授权现在的状态：已吊销 > 已过期 > 等待连接（批准了还没换到令牌）> 有效 */
+  function grantStatus(g) {
+    if (g.revokedAt) {
+      const why = {
+        'code-reuse': t('授权码被重复使用，自动吊销'),
+        'code-failed': t('授权码校验没通过，自动作废'),
+        'refresh-reuse': t('刷新令牌被重复使用，自动吊销'),
+      }[g.revokedReason];
+      const tip = why ? t('{reason}（{time}）', { reason: why, time: formatTime(g.revokedAt) }) : formatTime(g.revokedAt);
+      return h('span', { class: 'badge badge-danger', tabindex: '0', dataset: { tip } }, t('已吊销'));
+    }
+    if (typeof g.expiresAt === 'number' && g.expiresAt <= Date.now()) {
+      return h('span', { class: 'badge badge-warning', dataset: { tip: formatTime(g.expiresAt) } }, t('已过期'));
+    }
+    if (!g.activatedAt) return h('span', { class: 'badge badge-neutral' }, t('等待连接'));
+    return h('span', { class: 'badge badge-success' }, t('有效'));
+  }
+
+  function renderGrants() {
+    if (!grants.length) return renderEmpty(t('还没有 OAuth 授权'), null, null, 'grant');
+    return h(
+      'div',
+      { class: 'table-wrap' },
+      h(
+        'table',
+        { class: 'data-table' },
+        h(
+          'thead',
+          null,
+          h(
+            'tr',
+            null,
+            h('th', null, t('名字')),
+            h('th', null, t('客户端')),
+            h('th', null, t('范围')),
+            h('th', null, t('批准时间')),
+            h('th', null, t('最近使用')),
+            h('th', null, t('到期')),
+            h('th', null, t('状态')),
+            h('th', { class: 'cell-actions' }, h('span', { class: 'sr-only' }, t('操作'))),
+          ),
+        ),
+        h(
+          'tbody',
+          null,
+          grants.map((g) =>
+            h(
+              'tr',
+              { dataset: { rowKey: g.id } },
+              // 审计里的身份和批准人收进悬停提示，名字和批准时间底下画虚线
+              h(
+                'td',
+                { dataset: { label: t('名字') } },
+                h('strong', { class: 'tip-text', tabindex: '0', dataset: { tip: t('审计身份：{actor}', { actor: g.actor }) } }, g.name),
+              ),
+              h('td', { dataset: { label: t('客户端') }, class: 'mono nowrap' }, g.clientHost),
+              h('td', { dataset: { label: t('范围') } }, renderScope(g)),
+              h(
+                'td',
+                { dataset: { label: t('批准时间') } },
+                h(
+                  'span',
+                  g.createdBy
+                    ? {
+                        class: 'mono nowrap small tip-text',
+                        tabindex: '0',
+                        dataset: { tip: t('批准人：{who}', { who: actorText(g.createdBy) }) },
+                      }
+                    : { class: 'mono nowrap small' },
+                  formatTime(g.createdAt),
+                ),
+              ),
+              h(
+                'td',
+                { dataset: { label: t('最近使用') }, class: 'mono', style: { whiteSpace: 'nowrap' } },
+                g.lastUsedAt ? formatTime(g.lastUsedAt) : t('未用过'),
+              ),
+              h('td', { dataset: { label: t('到期') }, class: 'nowrap' }, renderExpiry(g)),
+              h('td', { dataset: { label: t('状态') } }, grantStatus(g)),
+              h(
+                'td',
+                { class: 'cell-actions' },
+                h(
+                  'div',
+                  { class: 'row-actions' },
+                  g.revokedAt
+                    ? iconButton('trash', t('删除'), () => handleDeleteGrant(g), { tone: 'danger' })
+                    : iconButton('close', t('吊销'), () => handleRevokeGrant(g), { tone: 'danger' }),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  const loadGrants = loadInto(grantsWrap, {
+    load: () => listOAuthGrants(),
+    render: (list) => {
+      grants = Array.isArray(list) ? list : [];
+      return renderGrants();
+    },
+    isCurrent: ctx.isCurrent,
+  });
+
+  async function handleRevokeGrant(g) {
+    await confirmModal({
+      title: t('吊销授权 {name}', { name: g.name }),
+      message: t('立即生效：用这条授权的客户端下一次请求就会被拒绝，它开的后台命令会被停掉。要再用得重新连接并批准。'),
+      confirmText: t('确认吊销'),
+      danger: true,
+      onConfirm: async () => {
+        await revokeOAuthGrant(g.id);
+        toast(t('已吊销授权 {name}', { name: g.name }), 'success');
+        await loadGrants();
+      },
+    });
+  }
+
+  async function handleDeleteGrant(g) {
+    await confirmModal({
+      title: t('删除授权 {name}', { name: g.name }),
+      message: t('从列表里去掉这条已吊销的授权，审计记录不受影响。删除后无法恢复。'),
+      confirmText: t('确认删除'),
+      danger: true,
+      onConfirm: async () => {
+        await deleteOAuthGrant(g.id);
+        toast(t('已删除授权 {name}', { name: g.name }), 'success');
+        await loadGrants();
+      },
+    });
+  }
+
   // 刷新时旧列表留着，新数据回来直接换进去。机器列表给签发 / 编辑对话框的勾选列表用
   const loadTokens = loadInto(listWrap, {
     load: () => Promise.all([listTokens(), listConnections()]),
@@ -912,4 +1077,5 @@ export function renderTokens(container, ctx) {
   });
 
   loadTokens();
+  loadGrants();
 }

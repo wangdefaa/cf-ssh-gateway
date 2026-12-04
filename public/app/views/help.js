@@ -108,6 +108,7 @@ function bodiesZh(origin) {
         '管理 token 仅用于登录面板，不要写进 AI 客户端；日常给每个客户端单独签发 API 令牌，随时可吊销，吊销后可从列表删除。吊销或改范围时，它在跑的后台命令会被停掉。',
         '令牌可限定机器范围、命令黑白名单、有效期和次数上限，不能登面板也不能开终端。',
         '命令（含后台命令）、文件操作和登记指纹各计一次，被拒或失败不退回；列机器、任务开关不计次。到期或用完可在编辑里延长或调高上限。',
+        'claude.ai 这类客户端走 OAuth：点 Connect 会打开网关的授权页，由能登录面板的人批准并定下机器范围、命令名单和有效期。每批准一次，令牌页「OAuth 授权」多一条（悬停名字看审计身份，悬停批准时间看批准人），可随时吊销；范围不能改，要改就吊销后重新连接。OAuth 身份同样不能登面板、不能开终端。',
       ),
     ],
     ai: [
@@ -124,11 +125,19 @@ function bodiesZh(origin) {
       ),
       h('h3', null, 'MCP'),
       code(`claude mcp add --transport http cf-ssh ${origin}/mcp --header "Authorization: Bearer <令牌>"`),
-      p('claude.ai 网页版：添加自定义连接器，Authentication 选 No sign-in，Request headers 加 ', c('authorization'), '，把签发弹窗里的整串 ', c('Bearer <令牌>'), ' 一次粘进去（分开输入，空格会被吞掉）；套了 Access 再加 ', c('cf-access-client-id'), ' 和 ', c('cf-access-client-secret'), '。', c('Request headers'), ' 仍在 beta，部分账号可能没有。'),
+      h('h3', null, 'claude.ai 网页版'),
+      ol(
+        ['添加自定义连接器，地址填 ', c(`${origin}/mcp`), '，登录方式选 OAuth，OAuth client 保持 ', c("Claude's OAuth client (CIMD)"), '（有的界面写作 ', c("Use Claude's published identity"), '）。'],
+        ['点 Connect 会打开网关的授权页：登录面板，核对「批准后跳回」是 ', c('claude.ai'), '，选机器范围（必选）、命令名单和有效期（默认 30 天）再批准。'],
+        '之后可在令牌页的「OAuth 授权」里查看和吊销。',
+      ),
+      h('p', { class: 'help-warn' }, '只批准你自己刚发起的连接。Team / Enterprise 组织里每个成员都要各自过授权页，只有能登录面板的人批得了；别人发来的授权链接不要批准。'),
+      p('套了 Access 时，在连接器的 ', c('Request headers'), '（或 ', c('Add extra header'), '）里再加 ', c('cf-access-client-id'), ' 和 ', c('cf-access-client-secret'), '，并按下面「Cloudflare Access」一节放行三个 OAuth 地址。'),
+      p('个人账号也可以不走 OAuth：选 No sign-in，Request headers 加 ', c('authorization'), '，把签发弹窗里的整串 ', c('Bearer <令牌>'), ' 一次粘进去（分开输入，空格会被吞掉）。组织里的请求头是全员共用的，成员都能用这个令牌，不要这样接；已经这样接过的，删掉旧连接器并吊销那个令牌。'),
     ],
     audit: [
       ul(
-        ['命令、后台命令、文件传输、开终端、登记指纹/CA 和网页改 VPC 均先写审计再执行，写不进即拒绝。口令、token 和私钥自动打码为 ', h('span', { class: 'mask' }, '***'), '。'],
+        ['命令、后台命令、文件传输、开终端、登记指纹/CA、网页改 VPC 和批准 OAuth 授权均先写审计再执行，写不进即拒绝。口令、token 和私钥自动打码为 ', h('span', { class: 'mask' }, '***'), '。'],
         '点一行在原地展开详情，支持方向键上下切换；顶部可按关键字、机器、身份、动作、时间和结果组合筛选，支持导出 CSV / JSON Lines（最多 10 万行，导出记审计）。',
         ['多步操作可用任务（', c('cfssh run start'), ' / ', c('ssh_run_start'), '）折成一行，点开按步查看输出并支持「回放」；长耗时命令可用后台命令（', c('cfssh job start'), ' / ', c('ssh_job_start'), '），审计里仍是普通命令。'],
         ['默认保留 90 天，每天北京时间 03:00 清理。配了 R2 桶（', c('ARCHIVE'), '）后可在', link('#/settings', '设置'), '页开审计归档（默认开）、命令输出留存（单条上限 256 KiB）和网页终端录像（单段上限 8 MiB，支持倍速、跳空闲、按命令刻度跳转和搜索）。'],
@@ -152,7 +161,11 @@ function bodiesZh(origin) {
       code(
         `claude mcp add --transport http cf-ssh ${origin}/mcp \\\n  --header "Authorization: Bearer <令牌>" \\\n  --header "CF-Access-Client-Id: <Client ID>" \\\n  --header "CF-Access-Client-Secret: <Client Secret>"`,
       ),
-      p('经 Access 进来的邮箱和服务令牌 ID 可在', link('#/settings', '设置'), '页的「身份别名」设为易读名称，悬停可看原身份；仅影响页面展示，审计、筛选和导出保留原值。显示名不能和令牌同名，也不能叫 admin、system。'),
+      p('经 Access 进来的邮箱和服务令牌 ID 可在', link('#/settings', '设置'), '页的「身份别名」设为易读名称，悬停可看原身份；仅影响页面展示，审计、筛选和导出保留原值。显示名不能和令牌同名，不能叫 admin、system，也不能以 ', c('oauth:'), ' 开头。'),
+      h('h3', null, 'claude.ai 的 OAuth'),
+      p('claude.ai 取元数据、换令牌的请求过不了 Access。再建一个「自托管和私有」应用，只填下面三个路径，策略动作选「绕过」、对象选「所有人」：'),
+      code(`${host}/.well-known/oauth-protected-resource\n${host}/.well-known/oauth-authorization-server\n${host}/oauth/token`),
+      p('这三个地址只给出公开的元数据、用授权码或刷新令牌换令牌，网关自己校验。', c('/mcp'), '、授权页、面板和 ', c('/v1'), ' 仍在 Access 后面：连接器靠上面两个请求头带服务令牌，授权页由你在浏览器里过 Access 登录。'),
     ],
     vpc: [
       p('在', link('#/settings', '设置'), '页可查看并管理 Workers VPC 绑定，仅在同时满足「开启 Access 且本人经 Access 登录」「管理身份」「已配 API Token」时可编辑。'),
@@ -238,6 +251,7 @@ function bodiesEn(origin) {
         'Keep the admin token for the web UI only; issue separate API tokens per AI client so each can be scoped and revoked independently, then deleted from the list once revoked. Revoking a token or changing its scope stops the background commands it is running.',
         'Tokens can limit machines, command lists, expiry, and use counts; they cannot sign in to the UI or open terminals.',
         'Commands (including background jobs), file ops, and host trust count once each (never refunded on denial/failure); listing machines and task start/end do not count. Edit a token anytime to extend expiry or raise the cap.',
+        'Clients such as claude.ai use OAuth: clicking Connect opens the gateway\'s authorization page, where someone who can sign in to the UI approves it and sets machines, command lists, and expiry. Each approval adds an entry under "OAuth authorizations" on the Tokens page (hover the name for its audit identity, the approval time for the approver), revocable anytime; scope cannot be edited, so revoke and reconnect to change it. OAuth identities cannot sign in to the UI or open terminals either.',
       ),
     ],
     ai: [
@@ -254,11 +268,19 @@ function bodiesEn(origin) {
       ),
       h('h3', null, 'MCP'),
       code(`claude mcp add --transport http cf-ssh ${origin}/mcp --header "Authorization: Bearer <token>"`),
-      p('claude.ai on the web: add a custom connector, choose No sign-in under Authentication, add ', c('authorization'), ' under Request headers, and paste the full ', c('Bearer <token>'), ' string from the token dialog in one go (typing it in parts drops the space). Behind Access, also add ', c('cf-access-client-id'), ' and ', c('cf-access-client-secret'), '. Request headers are in beta and missing on some accounts.'),
+      h('h3', null, 'claude.ai on the web'),
+      ol(
+        ['Add a custom connector with the URL ', c(`${origin}/mcp`), ', choose OAuth as the sign-in method, and keep OAuth client set to ', c("Claude's OAuth client (CIMD)"), ' (some dialogs call it ', c("Use Claude's published identity"), ').'],
+        ['Clicking Connect opens the gateway\'s authorization page: sign in to the UI, check that "Redirects back to" shows ', c('claude.ai'), ', choose the machine scope (required), command lists, and expiry (30 days by default), then approve.'],
+        'Review and revoke it later under "OAuth authorizations" on the Tokens page.',
+      ),
+      h('p', { class: 'help-warn' }, 'Only approve a connection you just started yourself. In a Team or Enterprise organization every member goes through the authorization page separately, and only someone who can sign in to the UI can approve; never approve an authorization link someone sent you.'),
+      p('Behind Access, also add ', c('cf-access-client-id'), ' and ', c('cf-access-client-secret'), ' under ', c('Request headers'), ' (or ', c('Add extra header'), ') in the connector, and let the three OAuth URLs through as described under "Cloudflare Access" below.'),
+      p('A personal account can skip OAuth: choose No sign-in, add ', c('authorization'), ' under Request headers, and paste the full ', c('Bearer <token>'), ' string from the token dialog in one go (typing it in parts drops the space). In an organization request headers are shared by everyone, so every member could use that token; do not connect this way, and if you already did, delete the old connector and revoke that token.'),
     ],
     audit: [
       ul(
-        ['Commands, background jobs, file transfers, terminals, host trust/CAs, and web VPC edits write an audit entry before running (fail-closed). Passwords, tokens, and private keys are masked as ', h('span', { class: 'mask' }, '***'), '.'],
+        ['Commands, background jobs, file transfers, terminals, host trust/CAs, web VPC edits, and OAuth approvals write an audit entry before running (fail-closed). Passwords, tokens, and private keys are masked as ', h('span', { class: 'mask' }, '***'), '.'],
         'Click a row to expand details inline (use arrow keys to navigate); filter by keyword, machine, identity, action, time, or result, and export CSV or JSON Lines locally (up to 100,000 rows, audited).',
         ['Group multi-step work into a task (', c('cfssh run start'), ' / ', c('ssh_run_start'), ') to collapse steps into one row with step-by-step output and replay; run long jobs in the background (', c('cfssh job start'), ' / ', c('ssh_job_start'), ').'],
         ['Logs default to 90 days and prune daily at 19:00 UTC. With an R2 bucket (', c('ARCHIVE'), '), toggle audit archiving (on by default), command output retention (256 KiB cap), and web terminal recordings (8 MiB cap, with speed, skip-idle, command ticks, and search) in ', link('#/settings', 'Settings'), '.'],
@@ -282,7 +304,11 @@ function bodiesEn(origin) {
       code(
         `claude mcp add --transport http cf-ssh ${origin}/mcp \\\n  --header "Authorization: Bearer <token>" \\\n  --header "CF-Access-Client-Id: <Client ID>" \\\n  --header "CF-Access-Client-Secret: <Client Secret>"`,
       ),
-      p('Give Cloudflare Access emails and service token IDs friendlier names under "Identity aliases" in ', link('#/settings', 'Settings'), ' (hover for the original). Display only; audit logs, filters, and exports keep the original. A display name cannot match a token name or be admin or system.'),
+      p('Give Cloudflare Access emails and service token IDs friendlier names under "Identity aliases" in ', link('#/settings', 'Settings'), ' (hover for the original). Display only; audit logs, filters, and exports keep the original. A display name cannot match a token name, be admin or system, or start with ', c('oauth:'), '.'),
+      h('h3', null, 'OAuth for claude.ai'),
+      p('claude.ai\'s requests for metadata and tokens cannot pass Access. Create one more "Self-hosted" application with only the three paths below, policy action Bypass, selector Everyone:'),
+      code(`${host}/.well-known/oauth-protected-resource\n${host}/.well-known/oauth-authorization-server\n${host}/oauth/token`),
+      p('These three URLs only serve public metadata and exchange an authorization code or refresh token for tokens, which the gateway verifies itself. ', c('/mcp'), ', the authorization page, the UI, and ', c('/v1'), ' stay behind Access: the connector carries the service token in the two request headers above, and you pass the Access login in your browser for the authorization page.'),
     ],
     vpc: [
       p('View and manage Workers VPC bindings in ', link('#/settings', 'Settings'), '. Editing requires Access with a human login, admin role, and a configured Cloudflare API token.'),

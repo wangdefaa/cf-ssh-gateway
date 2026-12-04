@@ -40,3 +40,14 @@ export function actorLabel(actor, { nameClass = '', via = true } = {}) {
     h('span', { class: 'actor-via', tabindex: '0', dataset: { tip: access } }, `Access ${aliasOf(access) || shortAccess(access)}`),
   );
 }
+
+/** 身份写成一行文字，给悬停提示用：映射过的带上起的名字，原来的身份照样写出来 */
+export function actorText(actor) {
+  const { name, access } = parseActor(actor);
+  if (!access) {
+    const alias = aliasOf(name);
+    return alias ? `${alias} (${name})` : name || '-';
+  }
+  const alias = aliasOf(access);
+  return `${name} (${alias ? `${alias}, ${access}` : access})`;
+}

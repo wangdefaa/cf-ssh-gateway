@@ -2,7 +2,7 @@
 // 一条记录一行，点一行在原地展开详情（终端会话的命令、录像回放、留存的输出），见 audit-book.js
 
 import { aliasOf } from '../aliases.js';
-import { finishAuditExport, listAudit, listAuditPage, listConnections, listTokens, startAuditExport } from '../api.js';
+import { finishAuditExport, listAudit, listAuditPage, listConnections, listOAuthGrants, listTokens, startAuditExport } from '../api.js';
 import {
   EXPORT_MAX_ROWS,
   Q_MAX,
@@ -61,6 +61,7 @@ function actionOptions() {
     ['conn.', t('机器变更')],
     ['key.', t('密钥变更')],
     ['token.', t('令牌变更')],
+    ['oauth.', t('OAuth 授权')],
     ['known-hosts.', t('删除指纹')],
     ['host-ca.', t('主机 CA 变更')],
     ['settings.', t('设置变更')],
@@ -322,7 +323,7 @@ export function renderAudit(container, ctx) {
    * 身份的候选：管理员、自己（SSO 登录时）、定时任务，以及签发过的令牌（有效的在前，吊销的在后）。
    * 选令牌名时网关连同它的 MCP 调用（名字/mcp）和经 Access 的调用（名字(邮箱)）一起找
    */
-  function populateActorList(tokens) {
+  function populateActorList(tokens, grants = []) {
     clear(actorSelect);
     const seen = new Set();
     const add = (value, label = value) => {
@@ -339,6 +340,10 @@ export function renderAudit(container, ctx) {
     const byName = (a, b) => a.name.localeCompare(b.name);
     for (const tok of named.filter((x) => !x.revokedAt).sort(byName)) add(tok.name);
     for (const tok of named.filter((x) => x.revokedAt).sort(byName)) add(tok.name, t('{name}（已吊销）', { name: tok.name }));
+    // OAuth 授权的身份（oauth:名字），同样有效的在前
+    const oauth = grants.filter((g) => g && typeof g.actor === 'string' && g.actor).map((g) => ({ name: g.actor, revokedAt: g.revokedAt }));
+    for (const g of oauth.filter((x) => !x.revokedAt).sort(byName)) add(g.name);
+    for (const g of oauth.filter((x) => x.revokedAt).sort(byName)) add(g.name, t('{name}（已吊销）', { name: g.name }));
     // 地址栏里手写的身份（如 laptop/mcp）不在列表里，原样加一项
     if (filters.actor) add(filters.actor);
     actorSelect.value = filters.actor;
@@ -535,6 +540,7 @@ export function renderAudit(container, ctx) {
           // 机器列表没取到时是 null：下次加载接着取，也不会把所有机器都标成「已删除」
           meta ? listConnections().catch(() => null) : Promise.resolve(null),
           meta ? listTokens().catch(() => []) : Promise.resolve(null),
+          meta ? listOAuthGrants().catch(() => []) : Promise.resolve(null),
           listAuditPage({ limit: peek ? size + 1 : size, offset, before, filters: apiFilters, count: needCount }),
         ]);
       } catch (err) {
@@ -544,7 +550,7 @@ export function renderAudit(container, ctx) {
         }
         throw err;
       }
-      const [conns, tokens, res] = got;
+      const [conns, tokens, grants, res] = got;
       if (peek) {
         // 多出来的那一条不画：后面至少还有一条，总数记成「这一页 + 1」并标上还有更多，翻到下一页时网关接着数
         res.more = res.rows.length > size;
@@ -552,7 +558,7 @@ export function renderAudit(container, ctx) {
         res.total = res.rows.length + (res.more ? 1 : 0);
       }
       if (seq !== loadSeq || res.rows.length || page === 1) {
-        return { conns, tokens, res, page, base, counted: needCount || peek, exact: needCount };
+        return { conns, tokens, grants, res, page, base, counted: needCount || peek, exact: needCount };
       }
       // 这一页的记录已经被清理掉了：回到第一页重新数
       resetPaging();
@@ -562,7 +568,7 @@ export function renderAudit(container, ctx) {
   // 旧的一页留着不清空，慢了才变淡；新的一页回来直接换进去，高度平滑过渡
   const reload = loadInto(listWrap, {
     load: fetchPage,
-    render: ({ conns, tokens, res, page, base, counted, exact }) => {
+    render: ({ conns, tokens, grants, res, page, base, counted, exact }) => {
       if (conns) {
         needMeta = false;
         connections = Array.isArray(conns) ? conns : [];
@@ -570,7 +576,7 @@ export function renderAudit(container, ctx) {
       }
       if (tokens) {
         tokenList = Array.isArray(tokens) ? tokens : [];
-        populateActorList(tokenList);
+        populateActorList(tokenList, Array.isArray(grants) ? grants : []);
       }
       // 机器列表没取到时不标「已删除」
       env = bookEnv({ tokens: tokenList, connections: needMeta ? null : connections });

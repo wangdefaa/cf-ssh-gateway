@@ -1,5 +1,5 @@
 import type { Env, Fail } from './env';
-import type { Actor } from './auth';
+import { type Actor, actorSince } from './auth';
 import type { JobView } from './session';
 import { listConns } from './db';
 import { normalizeFingerprint } from './hostkey';
@@ -349,7 +349,7 @@ async function callTool(name: string, args: Json, env: Env, ctx: ExecutionContex
         connection: connParam(args.connection),
         scope,
         owner: who.name,
-        ownerSince: who.issued?.createdAt,
+        ownerSince: actorSince(who),
         job: jobParam(args.jobId),
         stdoutOffset: optInt(args.stdoutOffset, 'stdoutOffset', 0, Number.MAX_SAFE_INTEGER) ?? 0,
         stderrOffset: optInt(args.stderrOffset, 'stderrOffset', 0, Number.MAX_SAFE_INTEGER) ?? 0,
@@ -364,7 +364,7 @@ async function callTool(name: string, args: Json, env: Env, ctx: ExecutionContex
         connection: connParam(args.connection),
         scope,
         owner: who.name,
-        ownerSince: who.issued?.createdAt,
+        ownerSince: actorSince(who),
         job: jobParam(args.jobId),
       };
       const r = await stubFor(env, p.connection).stopJob(p);

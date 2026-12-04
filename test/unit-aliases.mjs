@@ -68,6 +68,13 @@ t('显示名不能让人认错成别的主体：不能叫 admin、system，不�
     assert.match(one(name), /^显示名不能是邮箱或服务令牌 ID 的样子: /, JSON.stringify(name));
   }
   assert.equal(typeof one('administrator'), 'object', '只是以 admin 开头的可以');
+  // oauth: 开头的是 OAuth 授权在审计里的身份名
+  for (const name of ['oauth:claude-ai', 'OAuth:x', ' OAUTH:ops ']) {
+    assert.match(one(name), /^显示名不能以 oauth: 开头: /, JSON.stringify(name));
+  }
+  assert.equal(typeof one('oauth'), 'object', '不带冒号的可以');
+  // 已经存下的旧映射照样读得出来，不因为新规则整份作废
+  assert.equal(validateActorAliases([{ identity: 'a@x.com', name: 'oauth:old' }], true).length, 1);
   assert.match(one('小王@运维'), /^显示名不能是邮箱或服务令牌 ID 的样子: /, '带一个 @ 的都按邮箱的样子算');
   // 一个人有邮箱和服务令牌两种身份，可以起同一个名字
   assert.equal(

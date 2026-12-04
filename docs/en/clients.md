@@ -73,12 +73,27 @@ Behind Access, add the two service token headers from [access.md](access.md#cli-
 
 ### claude.ai custom connectors
 
-claude.ai connects via `Request headers` (currently in beta and unavailable on some accounts; without it you cannot connect yet, as the gateway does not support OAuth):
+claude.ai connects with OAuth: everyone who clicks Connect goes through the gateway's authorization page, approved by someone who can sign in to the admin UI.
 
-1. Settings → Customize → Connectors → add a custom connector with `https://<gateway-domain>/mcp`. The initial check sends no headers and reports a connection or sign-in error; click Continue anyway to configure it manually.
-2. Under Authentication, choose No sign-in.
-3. Under Request headers, add `authorization` with the value `Bearer <token>`. The token dialog shows the full string; **paste it in one go**. Typing `Bearer ` first and then pasting the token drops the space, causing a 401 while claude.ai only says it cannot connect.
-4. Behind Access, add `cf-access-client-id` and `cf-access-client-secret` with your service token.
+1. Add a custom connector (personal: Settings → Connectors; organization: Organization settings → Connectors) with `https://<gateway-domain>/mcp`.
+2. Choose OAuth as the sign-in method and keep OAuth client set to **Claude's OAuth client (CIMD)** (some dialogs call it Use Claude's published identity). Do not pick automatic registration (DCR) or your own OAuth client; the gateway does not support them.
+3. Behind Access, add `cf-access-client-id` and `cf-access-client-secret` with your service token under Request headers (or Add extra header), and let the three OAuth URLs through as described in [access.md](access.md#oauth-for-claudeai).
+4. Click Connect; the browser opens the gateway's authorization page. Sign in to the admin UI, check that "Redirects back to" shows `claude.ai`, name the authorization, choose the machine scope (required, nothing preselected), command allowlist and denylist, and expiry (30 days by default), then click Approve.
+5. Review and revoke it later under "OAuth authorizations" on the Tokens page. Scope cannot be edited: revoke and reconnect to change it.
+
+> **Only approve a connection you just started yourself.** Approving an authorization link someone sent you gives the access to them. In a Team or Enterprise organization every member goes through the authorization page separately, and cannot connect without an admin UI sign-in.
+
+If you previously put a token into an organization connector's request headers: switching to OAuth does not invalidate that token. Delete the old connector (or its `authorization` header) and revoke the token on the Tokens page in the admin UI; if it was the admin token or one from `API_TOKENS`, rotate that secret.
+
+What the gateway does (for comparing when another client fails to connect):
+
+- `/mcp` without an `Authorization` header, or with an invalid OAuth access token (`cfo_`), returns 401 with `WWW-Authenticate: Bearer resource_metadata="https://<gateway-domain>/.well-known/oauth-protected-resource/mcp"` (plus `error="invalid_token"` when a `cfo_` token is invalid). Any other invalid token (`cfs_`, static tokens) still gets a plain `Bearer`, so a local Claude Code with an expired token is not sent into OAuth.
+- `GET /.well-known/oauth-protected-resource` (with or without the `/mcp` suffix): `resource` is `https://<gateway-domain>/mcp` and `authorization_servers` is the gateway itself.
+- `GET /.well-known/oauth-authorization-server`: authorization endpoint `/oauth/authorize`, token endpoint `/oauth/token`; `S256` only, public clients (`none`), `authorization_code` and `refresh_token`, `client_id_metadata_document_supported: true`. No registration endpoint. After approval the redirect back carries `code`, `state`, and `iss`.
+- `POST /oauth/token`: `application/x-www-form-urlencoded`. Access tokens last 1 hour; every refresh returns a new pair and voids the old refresh token; an invalid refresh token returns `invalid_grant`.
+- Only the one Anthropic-hosted client and redirect URI are accepted; the remaining rules are in [security.md](security.md#oauth-authorization).
+
+A personal account can skip OAuth and send a token in a request header: under Authentication choose No sign-in, then under Request headers add `authorization` with the value `Bearer <token>`. The token dialog shows the full string; **paste it in one go**. Typing `Bearer ` first and then pasting the token drops the space, causing a 401 while claude.ai only says it cannot connect. **Do not connect this way in an organization**: request headers are shared by the whole organization, so every member could use the token.
 
 Requests come from Anthropic's servers (`160.79.104.0/21`), not your machine. If it fails, check `wrangler tail`: a 401 logs one `auth failed` line (recording only header shape and prefix, never the token; see [security.md](security.md#identity-and-authentication)), while no requests at all usually means Access blocked them.
 
@@ -128,7 +143,7 @@ Use background commands for builds, installs, or backups that would outlive a si
 
 Only the exact audit identity that started a job can poll or stop it (even an admin token gets 404 for another identity's job); a token reissued under the same name after revocation cannot pick up tasks or jobs from the old one. Up to 4 concurrent jobs per machine (429 if full). Each stream keeps only the latest 1 MiB in memory (`stdoutSkipped` / `stderrSkipped` report dropped bytes if you poll too slowly); with command output retention enabled, the first 2 MiB per stream are saved like `exec`.
 
-Finished results stay available for 10 minutes (up to the latest 8) before returning 404. While a job runs, `session/close` leaves that machine's cached session open (the machine is listed under `busy`, and `stop-daemon` says so). Running jobs are stopped (recorded as `abnormal`) when access is withdrawn: an admin edits the machine's address, credentials, route, command lists, or privilege settings, deletes it, removes its host fingerprint or host CA, or force-closes with `jobs`; revoking a token or changing its scope stops the jobs that token started.
+Finished results stay available for 10 minutes (up to the latest 8) before returning 404. While a job runs, `session/close` leaves that machine's cached session open (the machine is listed under `busy`, and `stop-daemon` says so). Running jobs are stopped (recorded as `abnormal`) when access is withdrawn: an admin edits the machine's address, credentials, route, command lists, or privilege settings, deletes it, removes its host fingerprint or host CA, or force-closes with `jobs`; revoking a token, changing its scope, or revoking an OAuth authorization stops the jobs it started.
 
 In the audit log, a background command is a regular `exec` entry (stopped jobs record `stopped`, counted as a failure). While a job runs, the DO wakes every 30s to stay alive and incurs DO duration charges. A gateway restart or new deployment drops in-flight jobs (poll returns 404, and the remote process may keep running); the next time the instance wakes it marks their audit rows `abnormal`. When attached to a task, the task is not idle while the job runs; the idle clock starts when it ends. A job using privilege escalation waits at most 60 seconds to start executing and returns 504 otherwise (for example when the host asks for a second factor).
 

@@ -2321,6 +2321,560 @@ await t('VPC 绑定：没配 Access 时 PUT 一律 403，只留下失败的审�
   d1(`DELETE FROM audit WHERE action = 'vpc.update' AND id > ${Number(last)}`);
 });
 
+console.log('\nOAuth（claude.ai 连接器）');
+const OAUTH_CLIENT = 'https://claude.ai/oauth/mcp-oauth-client-metadata';
+const OAUTH_REDIRECT = 'https://claude.ai/api/mcp/auth_callback';
+const MCP_URL = U + '/mcp';
+const PRM_URL = `${U}/.well-known/oauth-protected-resource/mcp`;
+const newPkce = () => {
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  return { verifier, challenge: crypto.createHash('sha256').update(verifier).digest('base64url') };
+};
+/** 授权页交给网关的授权请求（字段名是驼峰，值是地址里的原样） */
+const authzRequest = (challenge, over = {}) => ({
+  clientId: OAUTH_CLIENT,
+  redirectUri: OAUTH_REDIRECT,
+  responseType: 'code',
+  codeChallenge: challenge,
+  codeChallengeMethod: 'S256',
+  state: `st-${RUN}`,
+  resource: MCP_URL,
+  ...over,
+});
+const tokenPost = async (form, headers = { 'content-type': 'application/x-www-form-urlencoded' }) => {
+  // 值是 undefined 的参数不带
+  const body = typeof form === 'string' ? form : new URLSearchParams(Object.entries(form).filter(([, v]) => v !== undefined)).toString();
+  const res = await fetch(U + '/oauth/token', { method: 'POST', headers, body });
+  const text = await res.text();
+  return { status: res.status, data: text ? JSON.parse(text) : null, headers: res.headers };
+};
+/** 管理员批准一次：返回授权 id、名字、回调地址里的授权码和 PKCE 校验串 */
+const approveGrant = async (name, grant = {}) => {
+  const pk = newPkce();
+  const r = await api('POST', '/v1/admin/oauth/authorize', {
+    json: { request: authzRequest(pk.challenge), grant: { name: `${name}-${RUN}`, connections: null, expiresAt: null, ...grant } },
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  const back = new URL(r.data.redirectTo);
+  return { id: r.data.id, name: r.data.name, back, code: back.searchParams.get('code'), verifier: pk.verifier };
+};
+const codeForm = (g, over = {}) => ({
+  grant_type: 'authorization_code',
+  code: g.code,
+  client_id: OAUTH_CLIENT,
+  redirect_uri: OAUTH_REDIRECT,
+  code_verifier: g.verifier,
+  resource: MCP_URL,
+  ...over,
+});
+const refreshForm = (refresh, over = {}) => ({ grant_type: 'refresh_token', refresh_token: refresh, client_id: OAUTH_CLIENT, resource: MCP_URL, ...over });
+/** 批准并换到令牌 */
+const connectGrant = async (name, grant) => {
+  const g = await approveGrant(name, grant);
+  const r = await tokenPost(codeForm(g));
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  return { ...g, access: r.data.access_token, refresh: r.data.refresh_token };
+};
+const grantRow = async (id) => (await api('GET', '/v1/admin/oauth/grants')).data.find((x) => x.id === id);
+const oauthAudit = async (after, action) =>
+  (await api('GET', `/v1/admin/audit?action=${action}&limit=50`)).data.filter((x) => x.id > after);
+const lastAuditId = async () => (await api('GET', '/v1/admin/audit?limit=1')).data[0]?.id ?? 0;
+const settle = () => new Promise((res) => setTimeout(res, 300));
+
+await t('/mcp 没带凭据、或带的 OAuth 令牌无效时 401 指向受保护资源元数据；带别的令牌无效、/v1 的 401 照旧', async () => {
+  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const post = (auth) =>
+    fetch(MCP_URL, { method: 'POST', headers: { 'content-type': 'application/json', ...(auth ? { Authorization: auth } : {}) }, body });
+  const none = await post();
+  assert.equal(none.status, 401);
+  assert.equal(none.headers.get('www-authenticate'), `Bearer resource_metadata="${PRM_URL}"`);
+  const oauth = await post('Bearer cfo_' + 'A'.repeat(43));
+  assert.equal(oauth.status, 401);
+  assert.equal(oauth.headers.get('www-authenticate'), `Bearer error="invalid_token", resource_metadata="${PRM_URL}"`);
+  // 用 cfs_ 令牌或静态令牌的客户端（Claude Code）令牌失效时看到的还是原来的 401，不会被带去走 OAuth
+  for (const auth of ['Bearer cfs_' + 'A'.repeat(43), 'Bearer nonsense', 'Bearercfs_' + 'A'.repeat(43), 'Basic abc']) {
+    const res = await post(auth);
+    assert.equal(res.status, 401, auth);
+    assert.equal(res.headers.get('www-authenticate'), 'Bearer', auth);
+  }
+  const v1 = await fetch(U + '/v1/connections');
+  assert.equal(v1.status, 401);
+  assert.equal(v1.headers.get('www-authenticate'), 'Bearer');
+});
+
+await t('两份发现文档不用凭据就能取，内容指向网关自己，没有注册接口', async () => {
+  for (const p of ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp']) {
+    const res = await fetch(U + p);
+    assert.equal(res.status, 200, p);
+    assert.match(res.headers.get('content-type'), /application\/json/);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const d = await res.json();
+    assert.equal(d.resource, MCP_URL);
+    assert.deepEqual(d.authorization_servers, [U]);
+  }
+  const res = await fetch(U + '/.well-known/oauth-authorization-server');
+  assert.equal(res.status, 200);
+  const d = await res.json();
+  assert.equal(d.issuer, U);
+  assert.equal(d.authorization_endpoint, U + '/oauth/authorize');
+  assert.equal(d.token_endpoint, U + '/oauth/token');
+  assert.deepEqual(d.response_types_supported, ['code']);
+  assert.deepEqual(d.grant_types_supported, ['authorization_code', 'refresh_token']);
+  assert.deepEqual(d.code_challenge_methods_supported, ['S256']);
+  assert.deepEqual(d.token_endpoint_auth_methods_supported, ['none']);
+  assert.equal(d.client_id_metadata_document_supported, true);
+  assert.equal(d.authorization_response_iss_parameter_supported, true);
+  assert.equal(d.registration_endpoint, undefined);
+  assert.equal((await fetch(U + '/.well-known/oauth-authorization-server', { method: 'POST' })).status, 405);
+  // 没有动态注册
+  const reg = await fetch(U + '/oauth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  assert.ok(reg.status === 404 || reg.status === 405, String(reg.status));
+});
+
+await t('授权页是管理网页的外壳：防嵌入的头都在，只是不带 COOP', async () => {
+  const res = await fetch(U + '/oauth/authorize?client_id=x');
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/html/);
+  const csp = res.headers.get('content-security-policy');
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.match(csp, /script-src 'self'/);
+  assert.equal(res.headers.get('x-frame-options'), 'DENY');
+  assert.equal(res.headers.get('cross-origin-opener-policy'), null);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.match(await res.text(), /<script type="module" src="\/app\/main\.js/);
+  assert.equal((await fetch(U + '/')).headers.get('cross-origin-opener-policy'), 'same-origin');
+  assert.equal((await fetch(U + '/oauth/authorize', { method: 'POST' })).status, 405);
+});
+
+await t('授权请求校验：客户端、回调地址、PKCE、resource 不对的一律 400，不给跳转地址，也不留授权', async () => {
+  const pk = newPkce();
+  const post = (p, over, grant) =>
+    api('POST', p, { json: { request: authzRequest(pk.challenge, over), ...(grant ? { grant } : {}) } });
+  const ok = await post('/v1/admin/oauth/authorize/check', {});
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.deepEqual(ok.data.client, { id: OAUTH_CLIENT, host: 'claude.ai', name: 'Claude' });
+  assert.deepEqual(ok.data.redirect, { uri: OAUTH_REDIRECT, host: 'claude.ai' });
+  assert.equal(ok.data.resource, MCP_URL);
+  assert.match(ok.data.suggestedName, /^claude-ai/);
+  // 没带 resource 也行，照样绑定到网关自己的 MCP 地址
+  assert.equal((await post('/v1/admin/oauth/authorize/check', { resource: undefined })).data.resource, MCP_URL);
+  const bad = [
+    { clientId: 'https://evil.example/oauth/mcp-oauth-client-metadata' },
+    { clientId: 'https://claude.ai.evil.example/oauth/mcp-oauth-client-metadata' },
+    { clientId: 'https://claude.ai/oauth/another-client' },
+    { clientId: 'http://claude.ai/oauth/mcp-oauth-client-metadata' },
+    { clientId: 'https://claude.ai:8443/oauth/mcp-oauth-client-metadata' },
+    { clientId: 'claude-desktop' },
+    { clientId: [OAUTH_CLIENT, OAUTH_CLIENT] },
+    { redirectUri: OAUTH_REDIRECT + '/' },
+    { redirectUri: OAUTH_REDIRECT + '?next=https://evil.example' },
+    { redirectUri: 'https://evil.example/api/mcp/auth_callback' },
+    { redirectUri: 'http://127.0.0.1:53682/callback' },
+    { redirectUri: 'http://localhost/callback' },
+    { redirectUri: [OAUTH_REDIRECT, 'https://evil.example/cb'] },
+    { redirectUri: undefined },
+    { responseType: 'token' },
+    { codeChallengeMethod: 'plain' },
+    { codeChallengeMethod: undefined },
+    { codeChallenge: undefined },
+    { codeChallenge: 'too-short' },
+    { resource: 'https://other.example/mcp' },
+    { resource: U + '/v1/exec' },
+    { state: 'a\nb' },
+  ];
+  for (const over of bad) {
+    for (const [p, grant] of [
+      ['/v1/admin/oauth/authorize/check'],
+      ['/v1/admin/oauth/authorize', { name: `og-bad-${RUN}` }],
+      ['/v1/admin/oauth/authorize/deny'],
+    ]) {
+      const r = await post(p, over, grant);
+      assert.equal(r.status, 400, `${p} ${JSON.stringify(over)} → ${JSON.stringify(r.data)}`);
+      assert.equal(r.data.redirectTo, undefined);
+    }
+  }
+  assert.ok(!(await api('GET', '/v1/admin/oauth/grants')).data.some((x) => x.name === `og-bad-${RUN}`));
+  const en = await api('POST', '/v1/admin/oauth/authorize/check', { json: { request: authzRequest(pk.challenge, bad[0]) }, headers: EN });
+  assert.equal(en.status, 400);
+  assert.ok(!HAN.test(en.data.error), en.data.error);
+});
+
+await t('批准要管理身份：令牌和没带凭据的都不行，也看不到授权列表', async () => {
+  const pk = newPkce();
+  const body = { request: authzRequest(pk.challenge), grant: { name: `og-nope-${RUN}` } };
+  for (const p of ['/v1/admin/oauth/authorize/check', '/v1/admin/oauth/authorize', '/v1/admin/oauth/authorize/deny']) {
+    const r = await api('POST', p, { token: client.token, json: body });
+    assert.equal(r.status, 403, p);
+    assert.equal(r.data.redirectTo, undefined);
+    const none = await fetch(U + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal(none.status, 401, p);
+  }
+  assert.equal((await api('GET', '/v1/admin/oauth/grants', { token: client.token })).status, 403);
+  assert.equal((await api('DELETE', '/v1/admin/oauth/grants/og_AAAAAAAAAAAA', { token: client.token })).status, 403);
+  assert.ok(!(await api('GET', '/v1/admin/oauth/grants')).data.some((x) => x.name === `og-nope-${RUN}`));
+});
+
+await t('批准的输入校验：名字、范围、有效期照令牌的规则，不支持次数上限', async () => {
+  const pk = newPkce();
+  const approve = (grant) => api('POST', '/v1/admin/oauth/authorize', { json: { request: authzRequest(pk.challenge), grant } });
+  const full = { name: `og-x-${RUN}`, connections: null, expiresAt: null };
+  for (const grant of [
+    {},
+    { ...full, name: '' },
+    { ...full, name: 'a b' },
+    { ...full, name: 'a/b' },
+    { ...full, name: 'a@b' },
+    { ...full, connections: ['no-such-machine'] },
+    { ...full, connections: 't-ed' },
+    { ...full, commandWhitelist: ['('] },
+    { ...full, expiresAt: Date.now() - 1000 },
+    { ...full, maxUses: 5 },
+    // 范围和有效期必须写明：漏传不会变成「全部机器、永不过期」
+    { name: full.name },
+    { name: full.name, connections: null },
+    { name: full.name, expiresAt: null },
+    { name: full.name, connections: ['t-ed'] },
+  ]) {
+    const r = await approve(grant);
+    assert.equal(r.status, 400, `${JSON.stringify(grant)} → ${JSON.stringify(r.data)}`);
+  }
+  assert.equal((await api('POST', '/v1/admin/oauth/authorize', { json: { request: authzRequest(pk.challenge) } })).status, 400);
+  assert.ok(!(await api('GET', '/v1/admin/oauth/grants')).data.some((x) => x.name === `og-x-${RUN}`));
+  // 令牌名、身份别名的显示名不能冒充 OAuth 身份
+  const tok = await api('POST', '/v1/admin/tokens', { json: { name: `oauth:fake-${RUN}` } });
+  assert.equal(tok.status, 400, JSON.stringify(tok.data));
+  // 升级前就叫 oauth:xxx 的旧令牌还在的话，不能再批准一条会和它撞身份的授权
+  const old = await api('POST', '/v1/admin/tokens', { json: { name: `og-legacy-${RUN}` } });
+  assert.equal(old.status, 201, JSON.stringify(old.data));
+  try {
+    d1(`UPDATE api_tokens SET name = 'oauth:og-clash-${RUN}' WHERE id = '${old.data.id}'`);
+    const clash = await approve({ name: `og-clash-${RUN}`, connections: null, expiresAt: null });
+    assert.equal(clash.status, 409, JSON.stringify(clash.data));
+    assert.equal((await approve({ name: `OG-Clash-${RUN}`, connections: null, expiresAt: null })).status, 409);
+    assert.ok(!(await api('GET', '/v1/admin/oauth/grants')).data.some((x) => x.name.toLowerCase() === `og-clash-${RUN}`));
+  } finally {
+    await api('DELETE', `/v1/admin/tokens/${old.data.id}`);
+    await api('POST', `/v1/admin/tokens/${old.data.id}/purge`);
+  }
+});
+
+let og; // 下面几条用的同一条授权：只能访问 t-ed，带一条黑名单
+await t('完整流程：批准 → 换令牌 → 用访问令牌调 MCP；范围外的机器和黑名单命令 403', async () => {
+  const last = await lastAuditId();
+  const g = await approveGrant('og-main', { connections: ['t-ed'], commandBlacklist: ['\\bshutdown\\b'] });
+  assert.match(g.code, /^cfc_[A-Za-z0-9_-]{43}$/);
+  assert.equal(g.back.origin + g.back.pathname, OAUTH_REDIRECT);
+  assert.equal(g.back.searchParams.get('state'), `st-${RUN}`);
+  assert.equal(g.back.searchParams.get('iss'), U);
+  assert.deepEqual([...g.back.searchParams.keys()].sort(), ['code', 'iss', 'state']);
+  const pending = await grantRow(g.id);
+  assert.equal(pending.activatedAt, null);
+  assert.equal(pending.actor, `oauth:${g.name}`);
+  assert.equal(pending.createdBy, 'admin');
+  assert.equal(pending.clientHost, 'claude.ai');
+  assert.equal(pending.resource, MCP_URL);
+  assert.deepEqual(pending.connections, ['t-ed']);
+  assert.deepEqual(pending.commandBlacklist, ['\\bshutdown\\b']);
+  assert.equal(pending.expiresAt, null);
+
+  const r = await tokenPost(codeForm(g));
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.headers.get('cache-control'), 'no-store');
+  assert.equal(r.data.token_type, 'Bearer');
+  assert.equal(r.data.expires_in, 3600);
+  assert.match(r.data.access_token, /^cfo_[A-Za-z0-9_-]{43}$/);
+  assert.match(r.data.refresh_token, /^cfr_[A-Za-z0-9_-]{43}$/);
+  og = { ...g, access: r.data.access_token, refresh: r.data.refresh_token };
+  assert.ok((await grantRow(g.id)).activatedAt >= pending.createdAt);
+  // 授权列表里没有任何令牌或哈希
+  assert.ok(!JSON.stringify((await api('GET', '/v1/admin/oauth/grants')).data).match(/cf[cor]_|hash/i));
+
+  const init = await api('POST', '/mcp', {
+    token: og.access,
+    json: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-ai', version: '1' } } },
+  });
+  assert.equal(init.status, 200, JSON.stringify(init.data));
+  assert.ok(init.data.result.capabilities.tools);
+  const list = await mcpAs(og.access, 'ssh_list_connections', {});
+  assert.deepEqual(JSON.parse(list.data.result.content[0].text).map((c) => c.name), ['t-ed']);
+  const ok = await mcpAs(og.access, 'ssh_exec', { connection: 't-ed', command: 'echo oauth-ok' });
+  assert.equal(ok.data.result.isError, false, JSON.stringify(ok.data));
+  assert.equal(JSON.parse(ok.data.result.content[0].text).stdout, 'oauth-ok\n');
+  const out = await mcpAs(og.access, 'ssh_exec', { connection: 't-pw', command: 'echo no' });
+  assert.equal(out.data.result.isError, true);
+  assert.match(out.data.result.content[0].text, /^错误 403: /);
+  const read = await mcpAs(og.access, 'ssh_read_file', { connection: 't-pw', path: '/etc/hostname' });
+  assert.match(read.data.result.content[0].text, /^错误 403: /);
+  const black = await mcpAs(og.access, 'ssh_exec', { connection: 't-ed', command: 'shutdown -h now' });
+  assert.equal(black.data.result.isError, true);
+  assert.match(black.data.result.content[0].text, /^错误 403: /);
+
+  await settle();
+  const authz = await oauthAudit(last, 'oauth.authorize');
+  assert.equal(authz.length, 1, JSON.stringify(authz));
+  assert.equal(authz[0].actor, 'admin');
+  assert.equal(authz[0].outcome, 'ok');
+  assert.ok(authz[0].detail.startsWith(`${g.name}（客户端 claude.ai）`), authz[0].detail);
+  assert.ok(!/cf[cor]_/.test(authz[0].detail));
+  const conn = await oauthAudit(last, 'oauth.connect');
+  assert.equal(conn.length, 1, JSON.stringify(conn));
+  assert.equal(conn[0].actor, `oauth:${g.name}`);
+  const execs = (await api('GET', '/v1/admin/audit?action=exec&limit=20')).data.filter((x) => x.id > last);
+  assert.ok(execs.length >= 2, JSON.stringify(execs));
+  assert.ok(execs.every((x) => x.actor === `oauth:${g.name}/mcp`), JSON.stringify(execs.map((x) => x.actor)));
+  // 审计页的筛选用得上：按 OAuth 这一类动作、按授权的身份名（连同它经 MCP 的调用）都找得到
+  const cat = (await api('GET', '/v1/admin/audit?action=oauth.&limit=50')).data.filter((x) => x.id > last).map((x) => x.action);
+  assert.ok(cat.includes('oauth.authorize') && cat.includes('oauth.connect'), JSON.stringify(cat));
+  const mine = (await api('GET', `/v1/admin/audit?actor=${encodeURIComponent(`oauth:${g.name}`)}&limit=50`)).data.filter((x) => x.id > last);
+  assert.ok(mine.some((x) => x.action === 'exec' && x.actor === `oauth:${g.name}/mcp`), JSON.stringify(mine.map((x) => [x.action, x.actor])));
+  assert.ok(mine.some((x) => x.action === 'oauth.connect'), JSON.stringify(mine.map((x) => x.action)));
+});
+
+await t('OAuth 访问令牌只在 /mcp 上认：调 /v1、开终端、进管理接口都是 401', async () => {
+  for (const [m, p, json] of [
+    ['GET', '/v1/connections'],
+    ['GET', '/v1/whoami'],
+    ['POST', '/v1/exec', { connection: 't-ed', command: 'echo via-v1' }],
+    ['POST', '/v1/admin/shell/ticket', { connection: 't-ed' }],
+    ['GET', '/v1/admin/oauth/grants'],
+    ['GET', '/v1/admin/tokens'],
+  ]) {
+    const r = await api(m, p, { token: og.access, json });
+    assert.equal(r.status, 401, `${m} ${p} → ${r.status}`);
+  }
+  // 刷新令牌、授权码不能当访问令牌用
+  assert.equal((await mcpAs(og.refresh, 'ssh_list_connections', {})).status, 401);
+  assert.equal((await mcpAs(og.code, 'ssh_list_connections', {})).status, 401);
+  // 访问令牌绑定批准时的连接地址：同一个网关换个主机名来调也不认
+  if (U.includes('127.0.0.1')) {
+    const other = await fetch(U.replace('127.0.0.1', 'localhost') + '/mcp', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${og.access}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+    assert.equal(other.status, 401);
+  }
+});
+
+await t('吊销授权时停掉它开的后台命令；吊销后同名重新批准的授权碰不到旧的', async () => {
+  const g = await connectGrant('og-job', { connections: ['t-ed'] });
+  const st = await mcpAs(g.access, 'ssh_job_start', { connection: 't-ed', command: 'sleep 4391' });
+  assert.equal(st.data.result.isError, false, JSON.stringify(st.data));
+  const job = JSON.parse(st.data.result.content[0].text).jobId;
+  assert.ok(job);
+  assert.ok((await remoteHas('[s]leep 4391')) >= 1);
+  const del = await api('DELETE', `/v1/admin/oauth/grants/${g.id}`);
+  assert.deepEqual([del.status, del.data.stoppedJobs, del.data.jobsNotStopped], [200, 1, 0], JSON.stringify(del.data));
+  assert.equal(await waitRemoteGone('[s]leep 4391'), 0, '远端进程被杀掉了');
+  assert.equal(await execOutcome('sleep 4391'), 'abnormal');
+  const [row] = (await api('GET', '/v1/admin/audit?limit=1&action=oauth.revoke')).data;
+  assert.match(row.detail, /，停掉后台命令 1 条$/);
+  // 名字放出来以后重新批准一条同名的：是另一个身份，查不到旧授权开的后台命令
+  const again = await connectGrant('og-job', { connections: ['t-ed'] });
+  const poll = await mcpAs(again.access, 'ssh_job_poll', { connection: 't-ed', jobId: job });
+  assert.equal(poll.data.result.isError, true, JSON.stringify(poll.data));
+  await api('DELETE', `/v1/admin/oauth/grants/${again.id}`);
+});
+
+await t('令牌接口：只收表单，参数缺了、重复了、类型不认的都按 OAuth 的格式报错', async () => {
+  assert.equal((await fetch(U + '/oauth/token')).status, 405);
+  const json = await tokenPost(JSON.stringify(refreshForm(og.refresh)), { 'content-type': 'application/json' });
+  assert.equal(json.status, 400);
+  assert.equal(json.data.error, 'invalid_request');
+  const kind = await tokenPost({ grant_type: 'client_credentials', client_id: OAUTH_CLIENT });
+  assert.equal(kind.data.error, 'unsupported_grant_type');
+  const missing = await tokenPost({ grant_type: 'refresh_token', client_id: OAUTH_CLIENT });
+  assert.equal(missing.data.error, 'invalid_request');
+  const dup = await tokenPost(`grant_type=refresh_token&client_id=${encodeURIComponent(OAUTH_CLIENT)}&refresh_token=${og.refresh}&refresh_token=${og.refresh}`);
+  assert.equal(dup.data.error, 'invalid_request');
+  const unknown = await tokenPost(refreshForm('cfr_' + 'A'.repeat(43)));
+  assert.equal(unknown.status, 400);
+  assert.equal(unknown.data.error, 'invalid_grant');
+  assert.equal(typeof unknown.data.error_description, 'string');
+  const big = await tokenPost('grant_type=refresh_token&pad=' + 'x'.repeat(20_000));
+  assert.equal(big.data.error, 'invalid_request');
+  // 客户端或 resource 写错：拒绝，但不烧掉这个刷新令牌
+  assert.equal((await tokenPost(refreshForm(og.refresh, { client_id: 'https://claude.ai/oauth/another-client' }))).data.error, 'invalid_grant');
+  assert.equal((await tokenPost(refreshForm(og.refresh, { resource: 'https://other.example/mcp' }))).data.error, 'invalid_target');
+  // 上面这些都没把授权弄坏
+  assert.equal((await mcpAs(og.access, 'ssh_list_connections', {})).status, 200);
+  assert.equal((await grantRow(og.id)).revokedAt, null);
+});
+
+await t('刷新：换出新的一对，旧刷新令牌作废', async () => {
+  const r = await tokenPost(refreshForm(og.refresh));
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.match(r.data.access_token, /^cfo_/);
+  assert.match(r.data.refresh_token, /^cfr_/);
+  assert.notEqual(r.data.access_token, og.access);
+  assert.notEqual(r.data.refresh_token, og.refresh);
+  assert.equal(r.data.expires_in, 3600);
+  const ok = await mcpAs(r.data.access_token, 'ssh_exec', { connection: 't-ed', command: 'echo after-refresh' });
+  assert.equal(JSON.parse(ok.data.result.content[0].text).stdout, 'after-refresh\n');
+  // 没有 resource 参数也能刷新
+  const again = await tokenPost(refreshForm(r.data.refresh_token, { resource: undefined }));
+  assert.equal(again.status, 200, JSON.stringify(again.data));
+  og = { ...og, access: again.data.access_token, refresh: again.data.refresh_token };
+  assert.equal((await mcpAs(og.access, 'ssh_list_connections', {})).status, 200);
+});
+
+await t('授权到期：访问令牌和刷新令牌都不再认', async () => {
+  const g = await connectGrant('og-exp', { connections: ['t-ed'], expiresAt: Date.now() + DAY });
+  const row = await grantRow(g.id);
+  assert.ok(Math.abs(row.expiresAt - (Date.now() + DAY)) < 60_000);
+  assert.equal((await mcpAs(g.access, 'ssh_list_connections', {})).status, 200);
+  d1(`UPDATE oauth_grants SET expires_at = ${Date.now() - 1000} WHERE id = '${g.id}'`);
+  const res = await api('POST', '/mcp', { token: g.access, json: { jsonrpc: '2.0', id: 1, method: 'tools/list' }, raw: true });
+  assert.equal(res.status, 401);
+  assert.match(res.headers.get('www-authenticate'), /^Bearer error="invalid_token", resource_metadata=/);
+  const r = await tokenPost(refreshForm(g.refresh));
+  assert.equal(r.data.error, 'invalid_grant');
+  await api('DELETE', `/v1/admin/oauth/grants/${g.id}`);
+});
+
+await t('授权码一次性：第二次出示吊销整条授权；PKCE 对不上的这次授权作废', async () => {
+  const last = await lastAuditId();
+  const g = await connectGrant('og-reuse', { connections: ['t-ed'] });
+  assert.equal((await mcpAs(g.access, 'ssh_list_connections', {})).status, 200);
+  const again = await tokenPost(codeForm(g));
+  assert.equal(again.status, 400);
+  assert.equal(again.data.error, 'invalid_grant');
+  assert.equal((await mcpAs(g.access, 'ssh_list_connections', {})).status, 401);
+  assert.equal((await tokenPost(refreshForm(g.refresh))).data.error, 'invalid_grant');
+  assert.equal((await grantRow(g.id)).revokedReason, 'code-reuse');
+
+  const p = await approveGrant('og-pkce', { connections: ['t-ed'] });
+  const wrong = await tokenPost(codeForm(p, { code_verifier: newPkce().verifier }));
+  assert.equal(wrong.data.error, 'invalid_grant');
+  // 授权码已经废了，换成对的校验串也没用
+  assert.equal((await tokenPost(codeForm(p))).data.error, 'invalid_grant');
+  assert.equal((await grantRow(p.id)).revokedReason, 'code-failed');
+
+  for (const over of [{ redirect_uri: OAUTH_REDIRECT + '/' }, { client_id: 'https://claude.ai/oauth/another-client' }, { resource: 'https://other.example/mcp' }]) {
+    const q = await approveGrant('og-mis', { connections: ['t-ed'] });
+    assert.equal((await tokenPost(codeForm(q, over))).data.error, 'invalid_grant', JSON.stringify(over));
+    assert.equal((await grantRow(q.id)).revokedReason, 'code-failed');
+    assert.equal((await api('POST', `/v1/admin/oauth/grants/${q.id}/purge`)).status, 200);
+  }
+  await settle();
+  const auto = await oauthAudit(last, 'oauth.revoke');
+  assert.ok(auto.length >= 5, JSON.stringify(auto));
+  assert.ok(auto.every((x) => x.actor === 'system'), JSON.stringify(auto.map((x) => x.actor)));
+  assert.ok(auto.some((x) => x.detail.includes(g.name) && x.detail.includes('授权码被用了第二次')));
+});
+
+await t('授权码过期后换不到令牌', async () => {
+  const g = await approveGrant('og-late', { connections: ['t-ed'] });
+  d1(`UPDATE oauth_codes SET expires_at = ${Date.now() - 1000} WHERE grant_id = '${g.id}'`);
+  const r = await tokenPost(codeForm(g));
+  assert.equal(r.status, 400);
+  assert.equal(r.data.error, 'invalid_grant');
+  assert.equal((await grantRow(g.id)).revokedReason, 'code-failed');
+});
+
+await t('换掉的刷新令牌又被拿来用：整条授权吊销，新旧令牌一起失效', async () => {
+  const g = await connectGrant('og-rot', { connections: ['t-ed'] });
+  const next = await tokenPost(refreshForm(g.refresh));
+  assert.equal(next.status, 200, JSON.stringify(next.data));
+  assert.equal((await mcpAs(next.data.access_token, 'ssh_list_connections', {})).status, 200);
+  const replay = await tokenPost(refreshForm(g.refresh));
+  assert.equal(replay.status, 400);
+  assert.equal(replay.data.error, 'invalid_grant');
+  assert.equal((await mcpAs(next.data.access_token, 'ssh_list_connections', {})).status, 401);
+  assert.equal((await tokenPost(refreshForm(next.data.refresh_token))).data.error, 'invalid_grant');
+  const row = await grantRow(g.id);
+  assert.ok(row.revokedAt);
+  assert.equal(row.revokedReason, 'refresh-reuse');
+});
+
+await t('同名：有效的授权不能重名，还没连上的旧授权被新的替换', async () => {
+  const pk = newPkce();
+  const dup = await api('POST', '/v1/admin/oauth/authorize', {
+    json: { request: authzRequest(pk.challenge), grant: { name: og.name, connections: null, expiresAt: null } },
+  });
+  assert.equal(dup.status, 409, JSON.stringify(dup.data));
+  assert.equal((await mcpAs(og.access, 'ssh_list_connections', {})).status, 200);
+  const first = await approveGrant('og-pend', { connections: ['t-ed'] });
+  const second = await approveGrant('og-pend', { connections: ['t-ed'] });
+  assert.equal(await grantRow(first.id), undefined);
+  // 被替换掉的那次的授权码换不到令牌
+  assert.equal((await tokenPost(codeForm(first))).data.error, 'invalid_grant');
+  assert.equal((await tokenPost(codeForm(second))).status, 200);
+  await api('DELETE', `/v1/admin/oauth/grants/${second.id}`);
+});
+
+await t('带白名单的授权：只能执行命中的命令，文件工具关闭', async () => {
+  const g = await connectGrant('og-wl', { connections: ['t-ed'], commandWhitelist: ['^echo\\s'] });
+  const ok = await mcpAs(g.access, 'ssh_exec', { connection: 't-ed', command: 'echo wl-ok' });
+  assert.equal(JSON.parse(ok.data.result.content[0].text).stdout, 'wl-ok\n');
+  assert.match((await mcpAs(g.access, 'ssh_exec', { connection: 't-ed', command: 'id' })).data.result.content[0].text, /^错误 403: /);
+  assert.match((await mcpAs(g.access, 'ssh_read_file', { connection: 't-ed', path: '/etc/hostname' })).data.result.content[0].text, /^错误 403: /);
+  await api('DELETE', `/v1/admin/oauth/grants/${g.id}`);
+});
+
+await t('拒绝：只跳回允许的回调地址，带 access_denied 和 state，不留授权', async () => {
+  const last = await lastAuditId();
+  const before = (await api('GET', '/v1/admin/oauth/grants')).data.length;
+  const r = await api('POST', '/v1/admin/oauth/authorize/deny', { json: { request: authzRequest(newPkce().challenge) } });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  const back = new URL(r.data.redirectTo);
+  assert.equal(back.origin + back.pathname, OAUTH_REDIRECT);
+  assert.equal(back.searchParams.get('error'), 'access_denied');
+  assert.equal(back.searchParams.get('state'), `st-${RUN}`);
+  assert.equal(back.searchParams.get('iss'), U);
+  assert.equal(back.searchParams.get('code'), null);
+  assert.equal((await api('GET', '/v1/admin/oauth/grants')).data.length, before);
+  await settle();
+  assert.equal((await oauthAudit(last, 'oauth.deny')).length, 1);
+});
+
+await t('吊销：下一次请求就是 401，刷新也换不到；吊销后才能从列表删除', async () => {
+  const last = await lastAuditId();
+  assert.equal((await api('POST', `/v1/admin/oauth/grants/${og.id}/purge`)).status, 409);
+  assert.equal((await mcpAs(og.access, 'ssh_list_connections', {})).status, 200);
+  const del = await api('DELETE', `/v1/admin/oauth/grants/${og.id}`);
+  assert.equal(del.status, 200, JSON.stringify(del.data));
+  assert.deepEqual(del.data, { ok: true, stoppedJobs: 0, jobsNotStopped: 0 });
+  const res = await api('POST', '/mcp', { token: og.access, json: { jsonrpc: '2.0', id: 1, method: 'tools/list' }, raw: true });
+  assert.equal(res.status, 401);
+  assert.equal(res.headers.get('www-authenticate'), `Bearer error="invalid_token", resource_metadata="${PRM_URL}"`);
+  assert.equal((await mcpAs(og.access, 'ssh_exec', { connection: 't-ed', command: 'echo revoked' })).status, 401);
+  assert.equal((await tokenPost(refreshForm(og.refresh))).data.error, 'invalid_grant');
+  const row = await grantRow(og.id);
+  assert.ok(row.revokedAt);
+  assert.equal(row.revokedReason, 'admin');
+  assert.equal((await api('DELETE', `/v1/admin/oauth/grants/${og.id}`)).status, 404);
+  // 吊销后名字放出来，可以重新批准同名的
+  const re = await approveGrant('og-main', { connections: ['t-ed'] });
+  await api('DELETE', `/v1/admin/oauth/grants/${re.id}`);
+  assert.equal((await api('POST', `/v1/admin/oauth/grants/${og.id}/purge`)).status, 200);
+  assert.equal(await grantRow(og.id), undefined);
+  assert.equal((await api('POST', `/v1/admin/oauth/grants/${og.id}/purge`)).status, 404);
+  assert.equal((await api('DELETE', '/v1/admin/oauth/grants/not-an-id')).status, 400);
+  await settle();
+  const rev = await oauthAudit(last, 'oauth.revoke');
+  assert.ok(rev.some((x) => x.actor === 'admin' && x.detail === og.name && x.outcome === 'ok'), JSON.stringify(rev));
+  assert.ok((await oauthAudit(last, 'oauth.delete')).some((x) => x.detail === og.name));
+});
+
+await t('删掉机器时把它从授权范围里去掉', async () => {
+  await putConn('t-og', { ...base, privateKey: key('id_ed25519') });
+  const g = await connectGrant('og-conn', { connections: ['t-og', 't-ed'] });
+  assert.equal((await api('DELETE', '/v1/admin/connections/t-og')).status, 200);
+  assert.deepEqual((await grantRow(g.id)).connections, ['t-ed']);
+  // 同名机器再加回来，这条授权也碰不到
+  await putConn('t-og', { ...base, privateKey: key('id_ed25519') });
+  assert.match((await mcpAs(g.access, 'ssh_exec', { connection: 't-og', command: 'echo x' })).data.result.content[0].text, /^错误 403: /);
+  await api('DELETE', '/v1/admin/connections/t-og');
+  await api('DELETE', `/v1/admin/oauth/grants/${g.id}`);
+});
+
+// 这一节建的授权全部吊销并从列表里删掉
+for (const g of (await api('GET', '/v1/admin/oauth/grants')).data.filter((x) => x.name.endsWith(`-${RUN}`))) {
+  if (!g.revokedAt) await api('DELETE', `/v1/admin/oauth/grants/${g.id}`);
+  await api('POST', `/v1/admin/oauth/grants/${g.id}/purge`);
+}
+
 await api('DELETE', '/v1/admin/connections/t-jt');
 remoteExec('t-ed', `rm -rf ${REMOTE}`); // t-ed 没有黑名单
 fs.rmSync(TMP, { recursive: true, force: true });

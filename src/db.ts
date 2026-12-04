@@ -311,20 +311,23 @@ export async function networkUsers(env: Env): Promise<Map<string, string[]>> {
 }
 
 /**
- * 删除连接，并在同一个事务（D1 batch）里把它的名字从所有 token 的范围里去掉：
+ * 删除连接，并在同一个事务（D1 batch）里把它的名字从所有 token 和 OAuth 授权的范围里去掉：
  * 之后再建同名机器，旧 token 不会自动获得访问权。范围被删空后是 []（一台都不能访问），不会变成 NULL（全部）。
  */
 export async function deleteConn(env: Env, name: string): Promise<boolean> {
-  const [del] = await env.DB.batch([
-    env.DB.prepare('DELETE FROM connections WHERE name = ?').bind(name),
+  const dropFromScope = (table: 'api_tokens' | 'oauth_grants') =>
     env.DB.prepare(
-      `UPDATE api_tokens
-         SET connections = (SELECT json_group_array(j.value) FROM json_each(api_tokens.connections) j WHERE j.value <> ?)
+      `UPDATE ${table}
+         SET connections = (SELECT json_group_array(j.value) FROM json_each(${table}.connections) j WHERE j.value <> ?)
        WHERE connections IS NOT NULL
          AND CASE WHEN json_valid(connections)
-               THEN EXISTS (SELECT 1 FROM json_each(api_tokens.connections) j WHERE j.value = ?)
+               THEN EXISTS (SELECT 1 FROM json_each(${table}.connections) j WHERE j.value = ?)
                ELSE 0 END`,
-    ).bind(name, name),
+    ).bind(name, name);
+  const [del] = await env.DB.batch([
+    env.DB.prepare('DELETE FROM connections WHERE name = ?').bind(name),
+    dropFromScope('api_tokens'),
+    dropFromScope('oauth_grants'),
   ]);
   return (del.meta.changes ?? 0) > 0;
 }

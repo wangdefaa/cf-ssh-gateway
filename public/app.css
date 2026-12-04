@@ -40,6 +40,7 @@
   --stagger: 24ms; /* 列表逐行进场的间隔，最多错开 5 行 */
   --busy-delay: 200ms; /* 忙碌、加载状态过这么久才出现 */
   --busy-min: 400ms; /* 忙碌状态一旦出现至少停这么久 */
+  --arm-delay: 1000ms; /* OAuth 授权页刚显示或刚拿到焦点，过这么久「批准」才能点（防双击劫持） */
   --tip-delay: 400ms; /* 悬停提示第一次出现前等这么久 */
   --tip-warm: 300ms; /* 提示刚消失这么久以内再悬停，不用再等 */
   --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1); /* 进场和状态变化 */
@@ -1203,6 +1204,12 @@ a.tag:hover {
 .btn-icon.is-pending:disabled {
   opacity: 1;
   cursor: progress;
+}
+
+/* OAuth 授权页的「批准」刚出现时短暂锁住（--arm-delay），同样不变灰 */
+.btn.is-arming:disabled {
+  opacity: 1;
+  cursor: default;
 }
 
 .is-busy > .spinner {
@@ -4140,6 +4147,105 @@ html[data-vt="logout"] .sidebar-brand .logo {
   }
 }
 
+/* ---------- OAuth 授权页（/oauth/authorize，不带侧栏）和令牌页的授权列表 ---------- */
+
+.oauth-card {
+  margin-top: 28px;
+}
+
+.authz-page {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 40px 20px 64px;
+}
+
+.authz-card {
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  gap: 26px;
+}
+
+.authz-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--rule2);
+}
+
+.authz-user {
+  margin-left: auto;
+  min-width: 0;
+  color: var(--mut);
+  font-size: 12.5px;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.authz-title {
+  font: 500 28px/1.15 var(--serif);
+  letter-spacing: 0.02em;
+}
+
+.authz-lead {
+  color: var(--ink2);
+}
+
+.authz-facts dd > strong + span.text-subtle {
+  margin-left: 6px;
+}
+
+/* 批准前再看一眼：这次到底给出去什么 */
+.authz-grant {
+  padding: 12px 14px;
+  border: 1px solid var(--rule2);
+  border-radius: 2px;
+  background: var(--sf);
+}
+
+.authz-summary {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 13.5px;
+}
+
+.authz-summary li + li {
+  margin-top: 2px;
+}
+
+.authz-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.authz-actions .btn {
+  min-width: 96px;
+}
+
+.authz-card .token-limit-inline > .input {
+  width: auto;
+}
+
+@media (max-width: 480px) {
+  .authz-page {
+    padding: 24px 16px 48px;
+  }
+
+  .authz-title {
+    font-size: 24px;
+  }
+
+  .authz-actions .btn {
+    flex: 1 1 0;
+  }
+}
+
 /* ---------- 令牌范围 ---------- */
 
 /* 列表里的「范围」一格：机器标签和命令名单标记排成一行，放不下换行 */
@@ -4490,14 +4596,17 @@ html[data-vt="logout"] .sidebar-brand .logo {
   outline-offset: 1px;
 }
 
-/* 设置页配了用户名映射的身份：显示起的名字，底下一条虚线，悬停看原来的身份 */
-.actor-alias {
+/* 设置页配了用户名映射的身份：显示起的名字，底下一条虚线，悬停看原来的身份。
+   别处带悬停说明的文字（.tip-text）也画这条虚线 */
+.actor-alias,
+.tip-text {
   text-decoration: underline dotted var(--mut);
   text-underline-offset: 3px;
   cursor: help;
 }
 
-.actor-alias:focus-visible {
+.actor-alias:focus-visible,
+.tip-text:focus-visible {
   outline: 2px solid var(--acc);
   outline-offset: 1px;
 }

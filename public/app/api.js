@@ -296,6 +296,42 @@ export function deleteToken(id) {
   });
 }
 
+// OAuth 授权（授权页和令牌页用）
+/**
+ * 授权页打开时核对一次授权请求。request 是地址里带来的参数：
+ * { responseType, clientId, redirectUri, codeChallenge, codeChallengeMethod, state, resource, scope }。
+ * 合规时返回 { client: { id, host, name }, redirect: { uri, host }, resource, suggestedName, takenNames }，不合规报 400
+ */
+export function checkOAuthRequest(request) {
+  return apiFetch('/v1/admin/oauth/authorize/check', { method: 'POST', body: { request } });
+}
+
+/**
+ * 批准：grant 是 { name, connections, commandWhitelist, commandBlacklist, expiresAt }（connections、expiresAt 必传，不限传 null；黑白名单可省略）。
+ * 返回 { id, name, redirectTo, codeExpiresAt }，页面跳到 redirectTo 把授权码交还给客户端
+ */
+export function approveOAuthRequest(request, grant) {
+  return apiFetch('/v1/admin/oauth/authorize', { method: 'POST', body: { request, grant } });
+}
+
+/** 拒绝：返回 { redirectTo }，带 access_denied 跳回客户端 */
+export function denyOAuthRequest(request) {
+  return apiFetch('/v1/admin/oauth/authorize/deny', { method: 'POST', body: { request } });
+}
+
+export function listOAuthGrants() {
+  return apiFetch('/v1/admin/oauth/grants');
+}
+
+export function revokeOAuthGrant(id) {
+  return apiFetch(`/v1/admin/oauth/grants/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+/** 删掉已吊销的授权（没吊销的网关返回 409） */
+export function deleteOAuthGrant(id) {
+  return apiFetch(`/v1/admin/oauth/grants/${encodeURIComponent(id)}/purge`, { method: 'POST' });
+}
+
 // 审计日志
 export function listAudit({ limit = 100, connection, parent, after, lang: reqLang } = {}) {
   const qs = new URLSearchParams();
