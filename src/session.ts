@@ -9,6 +9,7 @@ import {
   addKnownHost,
   auditFinish,
   auditFinishStarted,
+  auditFinishStrict,
   getConn,
   getKey,
   getKnownHosts,
@@ -21,6 +22,7 @@ import { b64decode, openKeySecret, openPrivSecret, openSecret, routeOf } from '.
 import { checkCommand, machinePolicy, shQuote, withDirectory } from './policy';
 import { type TokenScope, fileAccessDenied, scopeDenied } from './scope';
 import { redactCommand } from './redact';
+import { baseActor } from './overview';
 import { SETTLE_MS, TermAuditor, type CmdRecord } from './termaudit';
 import { HOST_KEY_TYPES, fingerprintOf, hostKeyAlgorithms, isHostKeyType, keyTypeOf } from './hostkey';
 import { KEX_ALGORITHMS, negotiatedKex } from './algorithms';
@@ -246,6 +248,14 @@ interface ExecHooks {
   onStream(kill: () => void): void;
 }
 
+/** 存储里的后台命令登记：审计记录的 id 和开始时间；命令结束了但结果没写进审计时，连结果一起记着 */
+interface JobMark {
+  id: number;
+  ts: number;
+  outcome?: string;
+  durationMs?: number;
+}
+
 /** 一条后台命令（见 SshSession.startJob）。只放内存：实例重启后就没了 */
 interface Job {
   id: string;
@@ -262,8 +272,10 @@ interface Job {
   signal?: string;
   endedAt?: number;
   stopRequested: boolean;
-  /** 管理员改了机器配置、删了机器或撤了主机信任，被网关停掉的 */
+  /** 被网关收权停掉的：管理员改了机器配置、删了机器、撤了主机信任、强制断开，或者开它的令牌被吊销、改了范围 */
   revoked?: boolean;
+  /** 结果没写进审计（D1 当时写不进去），登记还留着，等 recoverJobs 接着补 */
+  auditLost?: boolean;
   kill?: () => void;
   /** 等新输出（长轮询）、等结束的 */
   waiters: Set<() => void>;
@@ -371,6 +383,8 @@ export class SshSession extends DurableObject<Env> {
   /** 后台命令，键是 id：在跑的，和结束不到 JOB_KEEP_MS 的 */
   private jobs = new Map<string, Job>();
   private jobsRecovered = false;
+  /** 有后台命令的结果还没写进审计：alarm 隔一会儿醒来接着补，补完为止 */
+  private auditBacklog = false;
 
   // ---------- 生命周期 ----------
 
@@ -385,14 +399,19 @@ export class SshSession extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(this.nextAlarm());
   }
 
-  /** 下次 alarm：缓存连接空闲到期的时候；有后台命令时最晚 JOB_TICK_MS 后就醒，免得实例空闲被回收 */
+  /**
+   * 下次 alarm：缓存连接空闲到期的时候；有后台命令时最晚 JOB_TICK_MS 后就醒，免得实例空闲被回收。
+   * 有结果没写进审计时也一样，醒来接着补
+   */
   private nextAlarm(): number {
     const due = this.lastUsed + this.ttl;
-    return this.jobs.size ? Math.min(due, Date.now() + JOB_TICK_MS) : due;
+    return this.jobs.size || this.auditBacklog ? Math.min(due, Date.now() + JOB_TICK_MS) : due;
   }
 
   async alarm() {
     await this.recoverJobs();
+    // 还有审计没补上的：不管下面走哪条路，最晚 JOB_TICK_MS 后再醒一次
+    const wake = (at: number) => this.ctx.storage.setAlarm(this.auditBacklog ? Math.min(at, Date.now() + JOB_TICK_MS) : at);
     if (this.jobs.size) {
       this.pruneJobs(Date.now());
       if (this.jobs.size) {
@@ -402,17 +421,21 @@ export class SshSession extends DurableObject<Env> {
         return;
       }
     }
-    if (!this.live) return;
+    if (!this.live) {
+      if (this.auditBacklog) await wake(Date.now() + JOB_TICK_MS);
+      return;
+    }
     if (this.active > 0) {
-      await this.ctx.storage.setAlarm(Date.now() + this.ttl);
+      await wake(Date.now() + this.ttl);
       return;
     }
     const due = this.lastUsed + this.ttl;
     if (Date.now() < due - 500) {
-      await this.ctx.storage.setAlarm(due);
+      await wake(due);
       return;
     }
     this.closeLive();
+    if (this.auditBacklog) await wake(Date.now() + JOB_TICK_MS);
   }
 
   private closeLive() {
@@ -1248,7 +1271,11 @@ export class SshSession extends DurableObject<Env> {
         },
       };
       const once = (usePty: boolean, priv?: PrivilegeSpec) =>
-        this.withSession(conn, !!p.noCache, (live) => this.runExec(live.client, cmd, usePty, timeout, priv, hooks));
+        this.withSession(conn, !!p.noCache, async (live) => {
+          // 还在等连接或通道名额的时候被收权了：命令不再发出去（发出去再杀，远端已经执行了开头）
+          if (job.revoked) throw new GwError(409, '后台命令还没开始执行就被管理员停掉了');
+          return this.runExec(live.client, cmd, usePty, timeout, priv, hooks);
+        });
       const whole = p.privilege ? this.privileged(conn, p.privilege, cmd, pty, once) : once(pty);
       this.jobs.set(id, job);
       // 留一条登记：实例重启后凭它给这条命令的审计收尾（见 recoverJobs）
@@ -1370,26 +1397,62 @@ export class SshSession extends DurableObject<Env> {
   }
 
   /**
-   * 实例重启前还在跑的后台命令：内存里的状态没了，命令也随连接断了，可审计还停在 started。
-   * 开命令时在存储里留了登记，这里按登记把结果补成 abnormal。每个实例只查一次
+   * 给审计还停在 started 的后台命令收尾，按开命令时留在存储里的登记来：
+   * - 实例重启前还在跑的：内存里的状态没了，命令也随连接断了，补成 abnormal；
+   * - 命令结束时结果没写进审计的（D1 当时写不进去，见 settleJobAudit）：登记里记着结果，照它补。
+   * 审计写成了（或者那一行早就不是 started 了）才撤掉登记；写不进去就留着，alarm 隔一会儿再来。
+   * 没有欠账时每个实例只查一次
    */
   private async recoverJobs(): Promise<void> {
     if (this.jobsRecovered) return;
     this.jobsRecovered = true;
     try {
-      const lost = await this.ctx.storage.list<{ id: number; ts: number }>({ prefix: JOB_KEY });
+      const lost = await this.ctx.storage.list<JobMark>({ prefix: JOB_KEY });
       const now = Date.now();
       for (const [key, a] of lost) {
-        if (this.jobs.has(key.slice(JOB_KEY.length))) continue;
-        if (a && Number.isInteger(a.id) && (await auditFinishStarted(this.env, a.id, 'abnormal', Math.max(0, now - a.ts)))) {
-          await refreshRunOfStep(this.env, a.id);
+        // 内存里还有的：在跑的不动；刚结束、结果正在写的也不动（写不进去才会标 auditLost）
+        const mem = this.jobs.get(key.slice(JOB_KEY.length));
+        if (mem && !mem.auditLost) continue;
+        if (a && Number.isInteger(a.id)) {
+          const outcome = typeof a.outcome === 'string' ? a.outcome : 'abnormal';
+          const took = typeof a.durationMs === 'number' ? a.durationMs : Math.max(0, now - a.ts);
+          // 写不进去会抛错：登记留着，下面的 catch 记下欠账
+          if (await auditFinishStarted(this.env, a.id, outcome, took)) await refreshRunOfStep(this.env, a.id);
         }
         await this.ctx.storage.delete(key);
+        if (mem) mem.auditLost = false;
       }
+      this.auditBacklog = false;
     } catch (err) {
       this.jobsRecovered = false;
+      this.auditBacklog = true;
       console.error('job recovery failed', (err as Error)?.message);
+      // 可能是从 startJob 进来的，那时不一定有 alarm：定一个，免得这笔欠账等到下次有人用这台机器才补
+      await this.ctx.storage.setAlarm(Date.now() + JOB_TICK_MS).catch(() => {});
     }
+  }
+
+  /**
+   * 后台命令结束：把结果写进审计，写成了才撤掉登记。
+   * 写不进去时把结果记进登记（实例重启也不丢），标记欠账，由 alarm 里的 recoverJobs 接着补
+   */
+  private async settleJobAudit(job: Job, outcome: string, durationMs: number): Promise<void> {
+    const key = JOB_KEY + job.id;
+    try {
+      await auditFinishStrict(this.env, job.audit.id, outcome, durationMs);
+    } catch (err) {
+      console.error('job audit finish failed', job.audit.id, (err as Error)?.message);
+      job.auditLost = true;
+      this.jobsRecovered = false;
+      this.auditBacklog = true;
+      const mark: JobMark = { ...job.audit, outcome, durationMs };
+      await this.ctx.storage.put(key, mark).catch(() => {});
+      await this.ctx.storage.setAlarm(Date.now() + JOB_TICK_MS).catch(() => {});
+      return;
+    }
+    await this.ctx.storage.delete(key).catch(() => {});
+    // 这条命令挂在任务下面、任务又已经结束了的，补完结果把任务的汇总重算一遍
+    await refreshRunOfStep(this.env, job.audit.id);
   }
 
   private jobView(job: Job, stdoutOffset: number, stderrOffset: number): JobView {
@@ -1432,11 +1495,7 @@ export class SshSession extends DurableObject<Env> {
       outcome = job.state === 'exited' ? `exit=${r.exitCode}` : job.state;
     }
     this.wakeJob(job);
-    // 这条命令挂在任务下面、任务又已经结束了的，补完结果把任务的汇总重算一遍
-    this.ctx.waitUntil(
-      auditFinish(this.env, job.audit.id, outcome, job.endedAt - job.audit.ts).then(() => refreshRunOfStep(this.env, job.audit.id)),
-    );
-    void this.ctx.storage.delete(JOB_KEY + job.id).catch(() => {});
+    this.ctx.waitUntil(this.settleJobAudit(job, outcome, job.endedAt - job.audit.ts));
     // 开头那段已经在 r 里了（输出留存用的是它），不再占着；结束了的命令也只留最近几条
     job.out.release();
     job.err.release();
@@ -2531,25 +2590,45 @@ export class SshSession extends DurableObject<Env> {
     }
   }
 
-  /** 关闭缓存连接（相当于 stop-daemon）。shells 为真时连同打开中的交互式终端一起关闭 */
-  async closeSession(p: { shells?: boolean } = {}) {
+  /**
+   * 收权时停掉在跑的后台命令，不动缓存连接和终端。返回停了几条。
+   * 不给 token：这台机器上的全停（机器的命令名单或提权设置改了、管理员强制断开）；
+   * 给了 token：只停这个令牌开的（令牌被吊销或改了范围），它的几种身份写法（经 Access 的、MCP 的）都算
+   */
+  async revokeJobs(p: { token?: string } = {}): Promise<{ ok: true; stopped: number }> {
+    let stopped = 0;
+    for (const j of this.jobs.values()) {
+      if (j.state !== 'running') continue;
+      if (p.token !== undefined && baseActor(j.owner) !== p.token) continue;
+      j.revoked = true;
+      j.kill?.();
+      stopped++;
+    }
+    return { ok: true as const, stopped };
+  }
+
+  /**
+   * 关闭缓存连接（相当于 stop-daemon）。
+   * shells：管理员改了配置、删了机器或撤了主机信任，连同打开中的终端和在跑的后台命令一起关；
+   * jobs：管理员强制断开，停掉在跑的后台命令再关缓存连接，终端不动。
+   * 都不给时有后台命令在跑就不关，busy 是在跑的条数
+   */
+  async closeSession(p: { shells?: boolean; jobs?: boolean } = {}) {
     const had = !!this.live;
-    if (p.shells) {
-      // 管理员改了配置、删了机器或撤了主机信任：在跑的后台命令一并停掉（不走缓存连接的那些，光关缓存连接停不掉）
-      for (const j of this.jobs.values()) {
-        if (j.state !== 'running') continue;
-        j.revoked = true;
-        j.kill?.();
-      }
-    } else if (this.runningJobs() > 0) {
+    let stopped = 0;
+    if (p.shells || p.jobs) {
+      // 不走缓存连接的后台命令，光关缓存连接停不掉
+      stopped = (await this.revokeJobs()).stopped;
+    } else {
+      const busy = this.runningJobs();
       // 普通的断开谁都能调（范围内的令牌，次数用完的也行），不能让它把别人在跑的后台命令掐掉：
       // 缓存连接留着，命令跑完后照常按空闲关
-      return { ok: true as const, closed: false };
+      if (busy > 0) return { ok: true as const, closed: false, busy, stopped };
     }
     // 正在按旧配置建立的连接也作废：建好后不进缓存，直接断开（见 getLive 里 connecting !== entry 的分支）
     this.connecting = undefined;
     this.closeLive();
     if (p.shells) for (const kill of [...this.shellClosers]) kill();
-    return { ok: true as const, closed: had };
+    return { ok: true as const, closed: had, busy: 0, stopped };
   }
 }

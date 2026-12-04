@@ -84,7 +84,7 @@ cfssh exec [--json] [--timeout ms] [--directory dir] [--pty|--no-pty] [--sudo|--
 cfssh exec --connection "<连接名>" --command-file ./script.sh      # 多行脚本，必须是 LF 换行
 cfssh upload [--recursive] [--json] "<连接名>" <本地路径> <远端路径>
 cfssh download [--recursive] [--json] "<连接名>" <远端路径> <本地路径>
-cfssh stop-daemon [连接名]                                          # 关闭网关上的缓存连接
+cfssh stop-daemon [连接名]                                          # 关闭网关上的缓存连接；有后台命令在跑的机器不会断开，会单独说明
 cfssh whoami                                                        # 当前令牌的名字、有效期和已用次数
 cfssh run start "<连接名>" "<目的>"                                 # 开一个任务，输出 {"run": 任务 id, ...}
 cfssh run end <任务 id>                                             # 结束任务，输出步数、失败和被拒绝的步数

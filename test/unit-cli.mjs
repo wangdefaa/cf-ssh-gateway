@@ -1235,6 +1235,15 @@ try {
     assert.equal(r.code, 0, r.stderr);
     assert.deepEqual(recorded[0].json, { connection: 'web-1' });
     assert.equal(r.stdout, '网关上没有缓存连接\n');
+
+    // 有后台命令在跑的机器不断开：单独说明，不说成「没有缓存连接」
+    resetMock((rec, _req, res) => sendJson(res, 200, { closed: ['web-1'], busy: ['web-2'] }));
+    r = await runCli(['stop-daemon']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stdout, '已关闭网关上的缓存连接: web-1\n有后台命令在跑，没有断开: web-2\n');
+    resetMock((rec, _req, res) => sendJson(res, 200, { closed: [], busy: ['web-1'] }));
+    r = await runCli(['stop-daemon', 'web-1']);
+    assert.equal(r.stdout, '有后台命令在跑，没有断开: web-1\n');
   });
 
   // ================================================================
@@ -1403,25 +1412,33 @@ try {
     assert.equal(r.code, 1);
     assert.equal(r.stderr, `配置已存在: ${cfgFile}（覆盖请加 --force）\n`);
 
-    // 故意改松权限为 0644，再 --force 覆盖，权限应恢复为 0600；文件里手工加的别的设置照旧，只换 url 和 token
+    // 故意改松权限为 0644，再 --force 覆盖，权限应恢复为 0600；网关地址没变（只差结尾的 /）时，
+    // 文件里手工加的别的设置照旧，只换 token
+    const manual = { adminToken: 'a'.repeat(40), accessClientId: 'id.access', accessClientSecret: 's'.repeat(40), note: 'keep-me' };
     fs.chmodSync(cfgFile, 0o644);
-    fs.writeFileSync(
-      cfgFile,
-      JSON.stringify({ url: 'https://gw.example.com', token: initToken, accessClientId: 'id.access', accessClientSecret: 's'.repeat(40) }),
-    );
+    fs.writeFileSync(cfgFile, JSON.stringify({ url: 'https://gw.example.com', token: initToken, ...manual }));
     const initToken2 = 'u'.repeat(40);
+    r = await runCli(['init', '--url', 'https://gw.example.com/', '--token-stdin', '--force', '--config', cfgFile], {
+      config: null,
+      input: initToken2,
+    });
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stderr, '');
+    assert.equal(fs.statSync(cfgFile).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(fs.readFileSync(cfgFile, 'utf8')), { url: 'https://gw.example.com', token: initToken2, ...manual });
+
+    // 换了网关地址：旧网关的管理 token 和 Access 服务令牌不能跟着发给新地址，去掉并说明；别的设置照旧
     r = await runCli(['init', '--url', 'https://gw2.example.com', '--token-stdin', '--force', '--config', cfgFile], {
       config: null,
       input: initToken2,
     });
     assert.equal(r.code, 0, r.stderr);
-    assert.equal(fs.statSync(cfgFile).mode & 0o777, 0o600);
-    assert.deepEqual(JSON.parse(fs.readFileSync(cfgFile, 'utf8')), {
-      url: 'https://gw2.example.com',
-      token: initToken2,
-      accessClientId: 'id.access',
-      accessClientSecret: 's'.repeat(40),
-    });
+    assert.equal(
+      r.stderr,
+      '网关地址变了，没有保留旧配置里的 adminToken、accessClientId、accessClientSecret（它们是旧网关的凭据）；新网关需要的话请重新填写\n',
+    );
+    assert.deepEqual(JSON.parse(fs.readFileSync(cfgFile, 'utf8')), { url: 'https://gw2.example.com', token: initToken2, note: 'keep-me' });
+    assert.ok(!r.stdout.includes('a'.repeat(40)) && !r.stderr.includes('s'.repeat(40)), '提示里不带凭据的值');
 
     // 原文件不是合法 JSON：--force 照样能写，当成没有旧设置
     fs.writeFileSync(cfgFile, '{ not json');

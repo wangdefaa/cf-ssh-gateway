@@ -2,7 +2,7 @@
 import type { Env } from './env';
 import type { Actor } from './auth';
 import { ISSUED_TOKEN_RE } from './auth';
-import { diffActorAliases } from './aliases';
+import { RESERVED_ACTOR_NAMES, actorNameKey, diffActorAliases } from './aliases';
 import {
   ConnConflictError,
   ConflictError,
@@ -42,6 +42,7 @@ import {
   purgeExecOutputs,
   purgeRecordings,
   recordingExpiredBefore,
+  getActorAliases,
   getSettings,
   retentionLabel,
   setAuditArchive,
@@ -83,9 +84,11 @@ import {
   optInt,
   optStr,
   readJson,
+  revokeTokenJobs,
   scopeOf,
   strParam,
   stubFor,
+  withJobsNote,
 } from './http';
 
 const TICKET_TTL = 30_000;
@@ -505,6 +508,14 @@ export async function adminRoute(
     if (!env.ARCHIVE && (patch.auditArchive === true || patch.execOutput === true || patch.recording === true)) {
       throw new HttpError(400, '没有配置 R2 存储桶（wrangler.jsonc 的 r2_buckets，绑定名 ARCHIVE），不能开启');
     }
+    // 新起的、改过的显示名不能和令牌同名：审计里令牌显示的就是令牌名，同名了分不清是人还是令牌。
+    // 和上面一样在动任何设置之前查，免得一半改了一半报错
+    const aliasChanges = patch.actorAliases !== undefined ? diffActorAliases(before.actorAliases, patch.actorAliases) : [];
+    if (aliasChanges.some((c) => c.kind !== 'remove')) {
+      const tokenNames = new Set([...(await listTokenRows(env)).map((r) => r.name), ...envTokenNames(env)].map(actorNameKey));
+      const clash = aliasChanges.find((c) => c.kind !== 'remove' && tokenNames.has(actorNameKey(c.name)));
+      if (clash) throw new HttpError(409, `显示名 ${clash.name} 和一个令牌同名`);
+    }
     if (patch.auditRetentionDays !== undefined && patch.auditRetentionDays !== before.auditRetentionDays) {
       await setAuditRetention(env, patch.auditRetentionDays, actor.name);
       log({
@@ -546,7 +557,7 @@ export async function adminRoute(
       });
     }
     if (patch.actorAliases !== undefined) {
-      const changes = diffActorAliases(before.actorAliases, patch.actorAliases);
+      const changes = aliasChanges;
       if (changes.length) {
         await setActorAliases(env, patch.actorAliases, actor.name);
         // 一次改得多（脚本整份替换）时只记一条，免得一个请求写几十条审计
@@ -866,8 +877,15 @@ export async function adminRoute(
     const name = b.name as string;
     // 走 MCP 时的身份是「名字/mcp」，名字里带 / 会和别的令牌的 MCP 身份撞上
     if (name.includes('/')) throw new HttpError(400, 'token 名不能包含 /');
+    // 经单点登录的管理员在审计里就是邮箱，令牌名带 @ 会和他们的身份看成同一个
+    if (name.includes('@')) throw new HttpError(400, 'token 名不能包含 @');
     if (name === 'admin' || envTokenNames(env).includes(name)) {
       throw new HttpError(409, `名字 ${name} 已被管理 token 或 Worker Secret API_TOKENS 使用`);
+    }
+    // system 是定时清理的身份；和某条身份别名的显示名一样的，审计里也分不清
+    if (RESERVED_ACTOR_NAMES.includes(actorNameKey(name))) throw new HttpError(409, `名字 ${name} 是网关自己的身份名`);
+    if ((await getActorAliases(env)).some((a) => actorNameKey(a.name) === actorNameKey(name))) {
+      throw new HttpError(409, `名字 ${name} 和一条身份别名的显示名相同`);
     }
     const input = validateScopeInput(b);
     if (typeof input === 'string') throw new HttpError(400, input);
@@ -950,17 +968,25 @@ export async function adminRoute(
       if (!now || now.revoked_at !== null) return gone(now);
       throw new HttpError(400, '指定的机器已不存在，请刷新后重试');
     }
-    log({ action: 'token.update', detail: updateDetail(before, after), outcome: 'ok' });
-    return Response.json(tokenPublic(after));
+    // 范围收了（或者改了）：这个令牌开的后台命令是按旧范围放行的，停掉
+    const scopeChanged =
+      before.connections !== after.connections ||
+      before.command_whitelist !== after.command_whitelist ||
+      before.command_blacklist !== after.command_blacklist;
+    const jobs = scopeChanged ? await revokeTokenJobs(env, after.name) : { stopped: 0, failed: 0 };
+    log({ action: 'token.update', detail: withJobsNote(updateDetail(before, after), jobs), outcome: 'ok' });
+    return Response.json({ ...tokenPublic(after), ...(scopeChanged ? { stoppedJobs: jobs.stopped, jobsNotStopped: jobs.failed } : {}) });
   }
 
   const tokenId =
     req.method === 'DELETE' ? pathId(url.pathname, /^\/v1\/admin\/tokens\/([^/]+)$/, isTokenId, 'token id 非法') : null;
   if (tokenId) {
     const r = await revokeToken(env, tokenId);
-    log({ action: 'token.revoke', detail: r ? `${r.name} ${r.prefix}…` : tokenId, outcome: r ? 'ok' : 'missing' });
+    // 吊销之后它开的后台命令不再接着跑（最长能跑 4 小时）。吊销本身已经生效，命令没停成只在审计和返回里写明
+    const jobs = r ? await revokeTokenJobs(env, r.name) : { stopped: 0, failed: 0 };
+    log({ action: 'token.revoke', detail: r ? withJobsNote(`${r.name} ${r.prefix}…`, jobs) : tokenId, outcome: r ? 'ok' : 'missing' });
     if (!r) throw new HttpError(404, `token 不存在或已吊销: ${tokenId}`);
-    return Response.json({ ok: true });
+    return Response.json({ ok: true, stoppedJobs: jobs.stopped, jobsNotStopped: jobs.failed });
   }
 
   // 删掉已吊销的令牌，从列表里去掉。没吊销的要先吊销；审计记录不动

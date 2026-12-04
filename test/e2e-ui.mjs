@@ -3336,6 +3336,56 @@ if (CHROME) {
   });
 } else console.log('  - 跳过令牌页删除按钮的浏览器检查（找不到 Chrome，可以用 CHROME_PATH 指定）');
 
+if (CHROME) {
+  await t('机器详情页（无头 Chrome）：有后台命令在跑时点断开，弹确认框说明没断开；取消不动命令，确认后停掉命令并断开', async () => {
+    const tok = (await api('POST', '/v1/admin/tokens', { json: { name: `ui-job-${RUN}` } })).data;
+    const st = await api('POST', '/v1/jobs', { token: tok.token, json: { connection: C.pw, command: 'sleep 4391' } });
+    ok(st, 201);
+    const state = async () => (await api('POST', '/v1/jobs/poll', { token: tok.token, json: { connection: C.pw, job: st.data.job } })).data.state;
+    const b = await openChrome();
+    try {
+      await b.send('Page.navigate', { url: `${U}/#/login` });
+      await b.waitFor(`document.readyState === 'complete'`, 10_000, '登录页');
+      await b.js(
+        `window.__stale = true; sessionStorage.setItem('cfssh.adminToken', ${JSON.stringify(admin.token)}); localStorage.setItem('cfssh.lang', 'zh'); history.replaceState(null, '', '/#/machines/${encodeURIComponent(C.pw)}'); true`,
+      );
+      await b.send('Page.reload', { ignoreCache: true });
+      const closeBtn = `document.querySelector('button[aria-label="断开缓存连接"]')`;
+      const dialog = `document.querySelector('.modal-dialog[role="dialog"]')`;
+      const toasts = `[...document.querySelectorAll('.toast-msg')].map((x) => x.textContent)`;
+      await b.waitFor(`!window.__stale && !!(${closeBtn})`, 15_000, '机器详情页的断开按钮');
+      await b.js(`(${closeBtn}).click(); true`);
+      await b.waitFor(`!!(${dialog})?.textContent.includes('有后台命令在跑')`, 5000, '确认框');
+      assert.ok((await b.js(`(${dialog}).textContent`)).includes('连接没有断开'), '说明这次没有断开');
+      assert.equal(await state(), 'running', '弹框时命令还在跑');
+      // 取消：命令照常跑，也不提示「没有缓存连接」
+      await b.js(`[...(${dialog}).querySelectorAll('button')].find((x) => x.textContent === '取消').click(); true`);
+      await b.waitFor(`!(${dialog})`, 3000, '确认框关掉');
+      assert.equal(await state(), 'running');
+      assert.deepEqual(
+        (await b.js(toasts)).filter((x) => x.includes('缓存')),
+        [],
+      );
+      // 再点一次，确认：停掉命令并断开
+      await b.js(`(${closeBtn}).click(); true`);
+      await b.waitFor(`!!(${dialog})?.querySelector('.btn-danger')`, 5000, '确认框');
+      assert.equal(await b.js(`(${dialog}).querySelector('.btn-danger').textContent`), '停掉并断开');
+      await b.js(`(${dialog}).querySelector('.btn-danger').click(); true`);
+      await b.waitFor(`(${toasts}).includes('已停掉 1 条后台命令并断开连接')`, 10_000, '停掉后的提示');
+      let after = await state();
+      for (let i = 0; i < 60 && after === 'running'; i++) {
+        await sleep(150);
+        after = await state();
+      }
+      assert.equal(after, 'abnormal', '后台命令被停掉');
+    } finally {
+      await b.close();
+      await api('POST', '/v1/jobs/stop', { token: tok.token, json: { connection: C.pw, job: st.data.job } });
+      await api('DELETE', `/v1/admin/tokens/${tok.id}`);
+    }
+  });
+} else console.log('  - 跳过机器详情页断开按钮的浏览器检查（找不到 Chrome，可以用 CHROME_PATH 指定）');
+
 // ---------- 清理 ----------
 for (const name of Object.values(C)) await api('DELETE', `/v1/admin/connections/${encodeURIComponent(name)}`);
 await api('DELETE', `/v1/admin/connections/x-${RUN}`);

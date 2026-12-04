@@ -335,10 +335,23 @@ export function shQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/** 控制字符（含换行、回车、NUL）和 DEL */
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/**
+ * 工作目录里有没有控制字符。单引号在 POSIX shell 里包得住换行，csh / tcsh 包不住：
+ * 换行后面的内容会被登录 shell 当成另一条命令执行，而命令名单只查 command。入口处一律拒绝
+ */
+export function badDirectory(directory: string): boolean {
+  return CONTROL_CHARS.test(directory);
+}
+
 /**
  * 先进目录再执行。目录进不去就整条不执行：命令里有 ; 或换行时，`cd … && 命令` 只拦得住第一段，
- * 后面的会在登录目录里照常执行
+ * 后面的会在登录目录里照常执行。
+ * 写成一行（用 ; 不用换行）：提权时整条会包进单引号交给登录 shell，csh / tcsh 的单引号里不能有换行。
+ * 登录 shell 是 csh / tcsh 时这个保证做不到：它们的 cd 失败不会走到 `|| exit 1`，命令照样在登录目录里执行
  */
 export function withDirectory(directory: string | undefined, command: string): string {
-  return directory ? `cd -- ${shQuote(directory)} || exit 1\n${command}` : command;
+  return directory ? `cd -- ${shQuote(directory)} || exit 1; ${command}` : command;
 }

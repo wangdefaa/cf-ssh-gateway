@@ -182,6 +182,26 @@ await t('directory 进不去时整条命令都不执行（多条命令、多行�
     assert.deepEqual([r.data.exitCode, r.data.stdout], [1, ''], JSON.stringify(r.data));
   }
 });
+await t('directory 不能带换行等控制字符：csh / tcsh 登录 shell 会把换行后面的当成另一条命令，绕过命令名单', async () => {
+  const marker = `${REMOTE}/dir-inject`;
+  for (const directory of [`/tmp\ntouch ${marker}\n`, '/tmp\r', '/tmp\u0000x', '/tmp\tx', '/tmp\u007f']) {
+    for (const p of ['/v1/exec', '/v1/jobs']) {
+      const r = await api('POST', p, { json: { connection: 't-pw', command: 'pwd', directory } });
+      assert.equal(r.status, 400, `${p} ${JSON.stringify(directory)} ${JSON.stringify(r.data)}`);
+    }
+  }
+  const m = await mcp({
+    jsonrpc: '2.0',
+    id: 77,
+    method: 'tools/call',
+    params: { name: 'ssh_exec', arguments: { connection: 't-pw', command: 'pwd', directory: `/tmp\ntouch ${marker}\n` } },
+  });
+  assert.ok(m.data.error || m.data.result?.isError, JSON.stringify(m.data));
+  assert.equal(remoteExec('t-pw', `test -e ${marker} && echo yes || echo no`).stdout, 'no\n');
+  // 带目录的命令是一行（提权时整条包进单引号交给登录 shell，csh / tcsh 的单引号里不能有换行）
+  const ok = await api('POST', '/v1/exec', { json: { connection: 't-pw', command: 'pwd', directory: '/tmp' } });
+  assert.deepEqual([ok.data.exitCode, ok.data.stdout], [0, '/tmp\n'], JSON.stringify(ok.data));
+});
 await t('stdin 立即 EOF（cat 不会挂起）', async () => {
   const r = cli(['exec', '--timeout', '5000', 't-pw', 'cat; echo done']);
   assert.equal(r.stdout, 'done\n', r.stderr);
@@ -1856,7 +1876,7 @@ await t('后台命令比任务晚结束：任务的汇总跟着重算；有后�
   const end = await api('POST', '/v1/runs/end', { token: tok.token, json: { run } });
   assert.deepEqual([end.data.steps, end.data.failed], [1, 0]);
   const close = await api('POST', '/v1/session/close', { token: tok.token, json: { connection: 't-pw' } });
-  assert.deepEqual([close.status, close.data.closed], [200, []]);
+  assert.deepEqual([close.status, close.data.closed, close.data.busy], [200, [], ['t-pw']]);
   const done = await drainJob(tok.token, st.data.job);
   assert.deepEqual([done.last.state, done.last.exitCode, done.stdout], ['exited', 3, 'late\n']);
   let r = await runRow(run);
@@ -1866,9 +1886,98 @@ await t('后台命令比任务晚结束：任务的汇总跟着重算；有后�
   }
   assert.equal(r.outcome, 'steps=1 failed=1 denied=0');
 });
+/** 等远端这条命令的进程没了（收权后网关发 KILL，稍等一下） */
+const waitRemoteGone = async (pattern) => {
+  for (let i = 0; i < 40 && (await remoteHas(pattern)) > 0; i++) await new Promise((res) => setTimeout(res, 150));
+  return remoteHas(pattern);
+};
+const execOutcome = async (q) => {
+  for (let i = 0; i < 40; i++) {
+    const [row] = (await api('GET', `/v1/admin/audit?limit=1&action=exec&q=${encodeURIComponent(q)}`)).data;
+    if (row && row.outcome !== 'started') return row.outcome;
+    await new Promise((res) => setTimeout(res, 150));
+  }
+  return 'started';
+};
+await t('收权时停掉在跑的后台命令：改机器的命令名单、吊销令牌、改令牌范围都停，审计记 abnormal；别的令牌的、只改有效期的不停', async () => {
+  const BL = ['(^|[;&|()\\s])rm(\\s|$)'];
+  const a = await runTok('job-rv-a');
+  const b = await runTok('job-rv-b');
+  // 改机器的命令名单：这台机器上的全停，缓存连接不动
+  let st = await startJob(a.token, { command: 'sleep 4331' });
+  assert.equal(st.status, 201, JSON.stringify(st.data));
+  try {
+    await putConn('t-pw', { ...base, commandBlacklist: [...BL, 'e2e-never-matches'] });
+    const d = await drainJob(a.token, st.data.job);
+    assert.equal(d.last.state, 'abnormal');
+    assert.equal(await waitRemoteGone('[s]leep 4331'), 0, '远端进程被杀掉了');
+    assert.equal(await execOutcome('sleep 4331'), 'abnormal');
+  } finally {
+    await putConn('t-pw', { ...base, commandBlacklist: BL });
+  }
+  // 吊销令牌：只停它开的
+  st = await startJob(b.token, { command: 'sleep 4332' });
+  const other = await startJob(a.token, { command: 'sleep 4333' });
+  assert.deepEqual([st.status, other.status], [201, 201]);
+  const rv = await api('DELETE', `/v1/admin/tokens/${b.id}`);
+  assert.deepEqual([rv.status, rv.data.stoppedJobs, rv.data.jobsNotStopped], [200, 1, 0], JSON.stringify(rv.data));
+  assert.equal(await waitRemoteGone('[s]leep 4332'), 0);
+  assert.equal(await execOutcome('sleep 4332'), 'abnormal');
+  assert.ok((await remoteHas('[s]leep 4333')) >= 1, '别的令牌开的照常跑');
+  const [rvRow] = (await api('GET', `/v1/admin/audit?limit=1&action=token.revoke&q=${encodeURIComponent(b.prefix)}`)).data;
+  assert.match(rvRow.detail, /，停掉后台命令 1 条$/);
+  // 只改有效期：范围没变，不停
+  let up = await api('PATCH', `/v1/admin/tokens/${a.id}`, { json: { expiresAt: Date.now() + 3_600_000 } });
+  assert.deepEqual([up.status, up.data.stoppedJobs], [200, undefined], JSON.stringify(up.data));
+  assert.ok((await remoteHas('[s]leep 4333')) >= 1);
+  // 改了令牌的范围：它开的停掉
+  up = await api('PATCH', `/v1/admin/tokens/${a.id}`, { json: { commandBlacklist: ['e2e-never-matches'] } });
+  assert.deepEqual([up.status, up.data.stoppedJobs, up.data.jobsNotStopped], [200, 1, 0], JSON.stringify(up.data));
+  assert.equal((await drainJob(a.token, other.data.job)).last.state, 'abnormal');
+  assert.equal(await waitRemoteGone('[s]leep 4333'), 0);
+});
+await t('强制断开：管理身份带 jobs 才连后台命令一起停；令牌不行（403），不指明机器 400；普通的断开只报这台机器在忙', async () => {
+  const tok = await runTok('job-fc');
+  const st = await startJob(tok.token, { command: 'sleep 4335' });
+  assert.equal(st.status, 201, JSON.stringify(st.data));
+  let r = await api('POST', '/v1/session/close', { json: { connection: 't-pw' } });
+  assert.deepEqual([r.status, r.data.closed, r.data.busy], [200, [], ['t-pw']], '管理身份不带 jobs 也不动后台命令');
+  r = await api('POST', '/v1/session/close', { token: tok.token, json: { connection: 't-pw', jobs: true } });
+  assert.equal(r.status, 403, JSON.stringify(r.data));
+  assert.equal((await api('POST', '/v1/session/close', { json: { jobs: true } })).status, 400);
+  assert.ok((await remoteHas('[s]leep 4335')) >= 1);
+  r = await api('POST', '/v1/session/close', { json: { connection: 't-pw', jobs: true } });
+  assert.deepEqual([r.status, r.data.stoppedJobs, r.data.busy], [200, 1, []], JSON.stringify(r.data));
+  assert.equal((await drainJob(tok.token, st.data.job)).last.state, 'abnormal');
+  assert.equal(await waitRemoteGone('[s]leep 4335'), 0);
+  const [row] = (await api('GET', '/v1/admin/audit?limit=1&action=session.close')).data;
+  assert.match(row.outcome, /^closed=\d+ stopped=1$/);
+});
 await t('令牌名不能带 /（和 MCP 身份的 /mcp 后缀分不开）', async () => {
   const r = await api('POST', '/v1/admin/tokens', { json: { name: `bad-${RUN}/mcp` } });
   assert.equal(r.status, 400, JSON.stringify(r.data));
+});
+await t('令牌名和身份别名不能互相冒充：令牌名不带 @、不叫 system；显示名不叫 admin、不像邮箱、不和令牌同名；令牌也不能叫已有的显示名', async () => {
+  const mk = (name) => api('POST', '/v1/admin/tokens', { json: { name } });
+  assert.equal((await mk(`alice-${RUN}@example.com`)).status, 400, '带 @ 的名字和单点登录管理员的身份是一个样子');
+  assert.equal((await mk('system')).status, 409);
+  assert.equal((await mk('System')).status, 409);
+  const before = (await api('GET', '/v1/admin/settings')).data.actorAliases;
+  const save = (list) => api('PATCH', '/v1/admin/settings', { json: { actorAliases: [...before, ...list] } });
+  const id = (n) => `alias-${n}-${RUN}@example.com`;
+  try {
+    for (const name of ['admin', 'System', 'bob@example.com', 'abc.access']) {
+      assert.equal((await save([{ identity: id(1), name }])).status, 400, name);
+    }
+    const tok = await runTok('alias-clash');
+    const clash = await save([{ identity: id(1), name: tok.name.toUpperCase() }]);
+    assert.equal(clash.status, 409, '显示名和令牌同名（不分大小写）');
+    const ok = await save([{ identity: id(1), name: `小王-${RUN}` }]);
+    assert.equal(ok.status, 200, JSON.stringify(ok.data));
+    assert.equal((await mk(`小王-${RUN}`)).status, 409, '令牌不能叫已有的显示名');
+  } finally {
+    await api('PATCH', '/v1/admin/settings', { json: { actorAliases: before } });
+  }
 });
 await t('CLI：job start / wait（退出码同 exec）/ poll / stop', async () => {
   const st = cli(['job', 'start', 't-pw', 'echo cli-job; echo cli-err >&2; exit 3']);

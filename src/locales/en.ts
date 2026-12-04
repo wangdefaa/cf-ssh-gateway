@@ -100,6 +100,11 @@ const en: Record<string, string> = {
   'token id 非法': 'Invalid token ID',
   'token 名不能修改': 'Token name cannot be modified',
   'token 名不能包含 /': 'Token name cannot contain /',
+  'token 名不能包含 @': 'Token name cannot contain @',
+  '名字 {0} 是网关自己的身份名': 'The name {0} is reserved for the gateway itself',
+  '名字 {0} 和一条身份别名的显示名相同': 'The name {0} is already used as the display name of an identity alias',
+  '{0}，停掉后台命令 {1} 条': '{0}, stopped {1} background command(s)',
+  '{0}，有 {1} 台机器上的后台命令没停成': '{0}, background commands on {1} machine(s) could not be stopped',
   '至少要提供 connections、commandWhitelist、commandBlacklist、expiresAt、maxUses 之一':
     'At least one of connections, commandWhitelist, commandBlacklist, expiresAt, or maxUses must be provided',
   'token 不存在: {0}': 'Token not found: {0}',
@@ -296,6 +301,10 @@ const en: Record<string, string> = {
   '远端文件已存在: {0}（需要 overwrite=true）': 'Remote file already exists: {0} (requires overwrite=true)',
   'job 必须是开后台命令时返回的 id': 'job must be the id returned when the background command was started',
   '后台命令不存在或已过期，或者不是这个身份开的': 'Background command not found or expired, or it was started by another identity',
+  '后台命令还没开始执行就被管理员停掉了': 'The background command was stopped by an administrator before it started',
+  '停掉后台命令需要管理 token': 'Stopping background commands requires the admin token',
+  'jobs 要和 connection 一起用': 'jobs must be used together with connection',
+  '{0} 不能包含换行等控制字符，最长 4096 个字符': '{0} cannot contain line breaks or other control characters (max 4096 characters)',
   '这台机器上已经有 {0} 条后台命令在跑，等它们结束或停掉一条再开':
     '{0} background commands are already running on this machine. Wait for one to finish or stop one first.',
   '远端文件不存在了: {0}（expectSha256 要求覆盖已有的文件）': 'Remote file no longer exists: {0} (expectSha256 only overwrites an existing file)',
@@ -346,6 +355,9 @@ const en: Record<string, string> = {
   '显示名须为 1–{0} 个字符，不能包含括号、斜杠或不可见字符':
     'Display name must be 1–{0} characters with no parentheses, slashes, or invisible characters',
   '身份重复: {0}': 'Duplicate identity: {0}',
+  '显示名不能用 {0}：这是网关自己的身份名': 'Display name cannot be {0}: it is reserved for the gateway itself',
+  '显示名不能是邮箱或服务令牌 ID 的样子: {0}': 'Display name cannot look like an email or a service token ID: {0}',
+  '显示名 {0} 和一个令牌同名': 'Display name {0} is the same as a token name',
   '身份别名：变更 {0} 条': 'Identity aliases: {0} changed',
   '身份别名：新增 {0} → {1}': 'Identity alias: added {0} → {1}',
   '身份别名：删除 {0}（原：{1}）': 'Identity alias: removed {0} (was {1})',

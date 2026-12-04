@@ -272,7 +272,20 @@ export function renderMachineDetail(container, ctx) {
             const res = await closeSession(conn.name);
             await done();
             const closed = res && Array.isArray(res.closed) ? res.closed : [];
-            toast(closed.length > 0 ? t('已断开网关缓存的 SSH 连接') : t('当前无缓存中的 SSH 连接'), 'success');
+            const busy = res && Array.isArray(res.busy) ? res.busy : [];
+            if (busy.length > 0) {
+              // 有后台命令在跑时普通的断开不动它们；要停得管理员自己点头
+              await confirmModal({
+                title: t('有后台命令在跑'),
+                message: t('这台机器上有后台命令在跑，连接没有断开。要停掉这些命令再断开吗？'),
+                confirmText: t('停掉并断开'),
+                danger: true,
+                onConfirm: async () => {
+                  const forced = await closeSession(conn.name, { jobs: true });
+                  toast(t('已停掉 {n} 条后台命令并断开连接', { n: forced?.stoppedJobs ?? 0 }), 'success');
+                },
+              });
+            } else toast(closed.length > 0 ? t('已断开网关缓存的 SSH 连接') : t('当前无缓存中的 SSH 连接'), 'success');
             refreshAudit();
           } catch (err) {
             await done();

@@ -166,10 +166,11 @@ export function trustDraft(body) {
   });
 }
 
-export function closeSession(connection) {
+/** jobs：连同这台机器上在跑的后台命令一起停掉再断开（只有管理身份能用，要指明机器） */
+export function closeSession(connection, { jobs = false } = {}) {
   return apiFetch('/v1/session/close', {
     method: 'POST',
-    body: connection ? { connection } : {},
+    body: connection ? { connection, ...(jobs ? { jobs: true } : {}) } : {},
   });
 }
 

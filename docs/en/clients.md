@@ -46,7 +46,7 @@ Options must come before the machine name, and commands must be quoted. Pass `--
 
 ### client.json
 
-Default path is `~/.cf-ssh-gateway/client.json` (mode 600), overridable via `CFSSH_CONFIG`. `init` writes `url` and `token`; add other fields manually. `init --force` replaces those two and keeps the fields you added. Environment variables take precedence.
+Default path is `~/.cf-ssh-gateway/client.json` (mode 600), overridable via `CFSSH_CONFIG`. `init` writes `url` and `token`; add other fields manually. `init --force` replaces those two and keeps the fields you added; if the gateway URL also changes, `adminToken` and the Access service token are dropped (they belong to the old gateway) and must be re-entered if needed. Environment variables take precedence.
 
 | Field | Environment variable | Description |
 |---|---|---|
@@ -91,7 +91,7 @@ Send `Authorization: Bearer <token>`. Admin endpoints (`/v1/admin/*`) and the te
 | Endpoint | Description |
 |---|---|
 | `GET /v1/connections?group=&tag=` | List accessible machines |
-| `POST /v1/exec` | `{connection, command, directory?, timeoutMs?, pty?, privilege?, noCache?, cacheTtl?}` → `{exitCode, stdout, stderr, timedOut, abnormal, truncated, signal?}`, 2 MiB cap per stream |
+| `POST /v1/exec` | `{connection, command, directory?, timeoutMs?, pty?, privilege?, noCache?, cacheTtl?}` → `{exitCode, stdout, stderr, timedOut, abnormal, truncated, signal?}`, 2 MiB cap per stream; `directory` cannot contain line breaks or other control characters |
 | `POST /v1/jobs` | Same body as `exec` (`timeoutMs` default 30m, max 4h) → 201 `{job, timeoutMs}` |
 | `POST /v1/jobs/poll` | `{connection, job, stdoutOffset?, stderrOffset?, waitMs?}` → `{job, state, exitCode, signal?, durationMs, stdout, stderr, stdoutOffset, stderrOffset, stdoutTotal, stderrTotal, stdoutSkipped, stderrSkipped, more}` |
 | `POST /v1/jobs/stop` | `{connection, job}` → same shape plus `stopped` (`true` if stopped now, `false` if already finished) |
@@ -102,7 +102,7 @@ Send `Authorization: Bearer <token>`. Admin endpoints (`/v1/admin/*`) and the te
 | `PUT /v1/upload?connection&path&size&mtime&fileId&offset&final` | Upload a chunk from `offset` (32 MiB per chunk) |
 | `GET /v1/download?connection&path&offset` | Stream download; headers carry `x-file-size`, `x-file-mtime`, `x-offset` |
 | `POST /v1/fs/stat` `/v1/fs/mkdirp` `/v1/fs/walk` | `{connection, path}` stat, mkdir -p, or walk directory |
-| `POST /v1/session/close` | `{connection?}` close cached session (all in scope if omitted) |
+| `POST /v1/session/close` | `{connection?, jobs?}` close cached session (all in scope if omitted); returns `{closed, busy}`, where `busy` lists machines left open because a background command is running. `jobs: true` (admin only, requires `connection`) stops those commands too |
 | `GET /v1/whoami` | Token name, admin flag, version; D1 tokens add `expiresAt` (`null` if never), `maxUses` (`null` if unlimited), `useCount` |
 
 Pass `run` in the body (or query string) of `exec`, `jobs`, `upload/prepare`, `download`, `fs/mkdirp`, `fs/walk`, and `PUT /v1/upload` to group the call under a task.
@@ -128,7 +128,7 @@ Use background commands for builds, installs, or backups that would outlive a si
 
 Only the exact audit identity that started a job can poll or stop it (even an admin token gets 404 for another identity's job); a token reissued under the same name after revocation cannot pick up tasks or jobs from the old one. Up to 4 concurrent jobs per machine (429 if full). Each stream keeps only the latest 1 MiB in memory (`stdoutSkipped` / `stderrSkipped` report dropped bytes if you poll too slowly); with command output retention enabled, the first 2 MiB per stream are saved like `exec`.
 
-Finished results stay available for 10 minutes (up to the latest 8) before returning 404. While a job runs, `session/close` leaves that machine's cached session open; editing the machine's address, credentials, or route, deleting it, or removing its host fingerprint or host CA stops running jobs (recorded as `abnormal`).
+Finished results stay available for 10 minutes (up to the latest 8) before returning 404. While a job runs, `session/close` leaves that machine's cached session open (the machine is listed under `busy`, and `stop-daemon` says so). Running jobs are stopped (recorded as `abnormal`) when access is withdrawn: an admin edits the machine's address, credentials, route, command lists, or privilege settings, deletes it, removes its host fingerprint or host CA, or force-closes with `jobs`; revoking a token or changing its scope stops the jobs that token started.
 
 In the audit log, a background command is a regular `exec` entry (stopped jobs record `stopped`, counted as a failure). While a job runs, the DO wakes every 30s to stay alive and incurs DO duration charges. A gateway restart or new deployment drops in-flight jobs (poll returns 404, and the remote process may keep running); the next time the instance wakes it marks their audit rows `abnormal`. When attached to a task, the task is not idle while the job runs; the idle clock starts when it ends. A job using privilege escalation waits at most 60 seconds to start executing and returns 504 otherwise (for example when the host asks for a second factor).
 

@@ -7,6 +7,7 @@ import {
   HttpError,
   audited,
   connParam,
+  dirParam,
   endRun,
   failOutcome,
   execAuditDetail,
@@ -292,7 +293,7 @@ async function callTool(name: string, args: Json, env: Env, ctx: ExecutionContex
       const p = {
         connection: connParam(args.connection),
         command: strParam(args.command, 'command'),
-        directory: optStr(args.directory, 'directory'),
+        directory: dirParam(args.directory),
         timeoutMs: optInt(args.timeoutMs, 'timeoutMs', 1, 3_600_000),
         pty: optBool(args.pty, 'pty'),
         privilege: optPrivilege(args.privilege),
@@ -324,7 +325,7 @@ async function callTool(name: string, args: Json, env: Env, ctx: ExecutionContex
       const p = {
         connection: connParam(args.connection),
         command: strParam(args.command, 'command'),
-        directory: optStr(args.directory, 'directory'),
+        directory: dirParam(args.directory),
         timeoutMs: optInt(args.timeoutMs, 'timeoutMs', 1, JOB_TIMEOUT_MAX),
         pty: optBool(args.pty, 'pty'),
         privilege: optPrivilege(args.privilege),

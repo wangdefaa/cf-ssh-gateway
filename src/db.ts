@@ -484,6 +484,26 @@ export async function auditFinish(env: Env, id: number, outcome: string, duratio
   }
 }
 
+/** 和 auditFinish 一样补上结果，但写不进去会抛错：后台命令据此决定要不要留着登记再试 */
+export async function auditFinishStrict(env: Env, id: number, outcome: string, durationMs: number): Promise<void> {
+  await env.DB.prepare('UPDATE audit SET outcome = ?, duration_ms = ? WHERE id = ?').bind(outcome.slice(0, 500), durationMs, id).run();
+}
+
+/**
+ * 这个令牌（它的几种身份写法：名字、名字/mcp、名字(Access 身份)）还停在 started 的命令在哪些机器上。
+ * 收权时据此去停它开的后台命令；普通 exec 在途的也会算进来，多通知几台没有坏处
+ */
+export async function startedExecConns(env: Env, tokenName: string, since: number): Promise<string[]> {
+  const { results } = await env.DB.prepare(
+    `SELECT DISTINCT connection FROM audit
+     WHERE ts >= ? AND action = 'exec' AND outcome = 'started' AND connection IS NOT NULL
+       AND (actor = ? OR actor = ? || '/mcp' OR substr(actor, 1, length(?) + 1) = ? || '(')`,
+  )
+    .bind(since, tokenName, tokenName, tokenName, tokenName)
+    .all<{ connection: string }>();
+  return results.map((r) => r.connection);
+}
+
 /** 给 exec 的审计行标上输出有没有存下来（见 execout.ts 的 ExecOutputMark）。失败会抛错，调用方只打日志 */
 export async function setExecOutputMark(env: Env, id: number, mark: ExecOutputMark): Promise<void> {
   await env.DB.prepare("UPDATE audit SET exec_output = ? WHERE id = ? AND action = 'exec'").bind(mark, id).run();
@@ -793,17 +813,15 @@ export function refreshRunOfStep(env: Env, stepId: number): Promise<void> {
   return refreshRunWhere(env, 'id = (SELECT parent_id FROM audit WHERE id = ?)', stepId);
 }
 
-/** 只在还停在 started 时补上结果（实例重启后给丢了状态的后台命令收尾用），返回有没有改到 */
+/**
+ * 只在还停在 started 时补上结果（给丢了状态、或者结果当时没写进去的后台命令收尾用），返回有没有改到。
+ * 写不进去会抛错：调用方要分得清「早就收过尾了」和「这次没写成」，后一种得留着登记再试
+ */
 export async function auditFinishStarted(env: Env, id: number, outcome: string, durationMs: number): Promise<boolean> {
-  try {
-    const r = await env.DB.prepare("UPDATE audit SET outcome = ?, duration_ms = ? WHERE id = ? AND outcome = 'started'")
-      .bind(outcome.slice(0, 500), durationMs, id)
-      .run();
-    return (r.meta.changes ?? 0) > 0;
-  } catch (err) {
-    console.error('audit finish failed', id, (err as Error)?.message);
-    return false;
-  }
+  const r = await env.DB.prepare("UPDATE audit SET outcome = ?, duration_ms = ? WHERE id = ? AND outcome = 'started'")
+    .bind(outcome.slice(0, 500), durationMs, id)
+    .run();
+  return (r.meta.changes ?? 0) > 0;
 }
 
 /**

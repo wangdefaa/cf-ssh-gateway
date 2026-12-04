@@ -27,7 +27,7 @@ import {
 } from '../dom.js';
 import { locale, t } from '../i18n.js';
 
-const INVALID_TOKEN_NAME_RE = /[\u0000-\u001f\u007f\s()]/;
+const INVALID_TOKEN_NAME_RE = /[\u0000-\u001f\u007f\s()/@]/;
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -624,7 +624,7 @@ export function renderTokens(container, ctx) {
               setFieldError('name', t('名字长度须为 1–64 个字符'), nameInput);
               hasErr = true;
             } else if (INVALID_TOKEN_NAME_RE.test(name)) {
-              setFieldError('name', t('名字不能包含空白、括号或控制字符'), nameInput);
+              setFieldError('name', t('名字不能包含空白、括号、/、@ 或控制字符'), nameInput);
               hasErr = true;
             }
           }

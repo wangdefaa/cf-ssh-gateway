@@ -36,7 +36,7 @@ tar xzf ssh2-1.17.0.tgz
 diff -ru mscdex-ssh2-5c506eb/lib vendor/ssh2/lib
 ```
 
-除了上面删掉的两项，差异应该只有带 `cfssh-` 标记的地方。
+除了删掉的原生模块目录（`lib/protocol/crypto/src/`、`lib/protocol/crypto/binding.gyp`），差异应只有带 `cfssh-` 标记的地方。
 
 ## 维护规则
 
@@ -57,7 +57,7 @@ diff -ru mscdex-ssh2-5c506eb/lib vendor/ssh2/lib
 - [mscdex/ssh2#1517](https://github.com/mscdex/ssh2/pull/1517)：拒绝包长为 0 的通道。恶意服务器给 0 时，往通道写数据会死循环，DO 的 CPU 跑满（上游 #1504）。改在 `lib/protocol/handlers.misc.js`。
 - [mscdex/ssh2#1518](https://github.com/mscdex/ssh2/pull/1518) 的客户端部分：超出接收窗口的数据丢掉，跟 OpenSSH 一样。原版只拦窗口正好为 0 的情况，恶意服务器可以无视窗口一直发，网关暂停读取时（终端发送缓冲满）数据会无限堆在内存里（上游 #1505）。改在 `lib/client.js`。没合服务端的部分和顺带的 #1508 改动（`close()` 等待未写完的数据），网关用不到。
 
-都验过：PR 自带的测试（#1518 只取客户端部分）合之前失败、合之后通过。这几处和 `cfssh-sftp-patch`、`cfssh-hostkeys-patch` 的回归用例都在 `test/unit-ssh2.mjs`，在收进来时的版本上会失败。上游的其余测试合入前后结果一样（`test-misc-client-server.js` 两边都卡在解析不存在的域名上，是本机环境问题）。
+都验过：PR 自带的测试（#1518 只取客户端部分）合之前失败、合之后通过，上游其余测试合入前后结果一致。这几处和 `cfssh-sftp-patch`、`cfssh-hostkeys-patch` 的回归用例都在 `test/unit-ssh2.mjs`，在收进来时的版本上会失败。
 
 不合：
 
@@ -77,6 +77,6 @@ diff -ru mscdex-ssh2-5c506eb/lib vendor/ssh2/lib
 
 - #1534（2026-12-02）：有人说找不到私下报安全问题的渠道，没公开细节。上游出了修复要及时看。
 - CVE-2025-70034（#1484、#1520）：只有编号，没有细节，维护者也没收到报告。有人猜是 `RE_IDENT` 之类的正则 ReDoS，我们核对过这几个正则，没有回溯问题。
-- OpenSSH 10.6 默认会生成并加载 `ssh-mldsa44-ed25519` 主机公钥，会出现在 `hostkeys-00` 里。ssh2 解析时会跳过不认识的类型（`handlers.misc.js`），不影响连接，上面的 hostkeys 复现脚本也验证过。
+- OpenSSH 10.6 默认会生成并加载 `ssh-mldsa44-ed25519` 主机公钥，会出现在 `hostkeys-00` 里。ssh2 解析时会跳过不认识的类型（`handlers.misc.js`），不影响连接，`test/unit-ssh2.mjs` 已覆盖验证。
 
 上游以后有了新修复，照上面的办法评估，结果记在这里。

@@ -46,7 +46,7 @@ cfssh exec web-1 "uptime"
 
 ### client.json
 
-默认路径 `~/.cf-ssh-gateway/client.json`（权限 600），可用 `CFSSH_CONFIG` 更改。`init` 只写 `url` 和 `token`，其余按需手动补；`init --force` 换令牌时保留手动补的其他项。同名环境变量优先。
+默认路径 `~/.cf-ssh-gateway/client.json`（权限 600），可用 `CFSSH_CONFIG` 更改。`init` 只写 `url` 和 `token`，其余按需手动补；`init --force` 换令牌时保留手动补的其他项；网关地址也换了时不保留 `adminToken` 和 Access 服务令牌（它们是旧网关的凭据），需要的话重新填。同名环境变量优先。
 
 | 字段 | 环境变量 | 说明 |
 |---|---|---|
@@ -91,7 +91,7 @@ claude.ai 要用 `Request headers` 接入（现在是 beta，部分账号没有�
 | 接口 | 说明 |
 |---|---|
 | `GET /v1/connections?group=&tag=` | 列出可访问的机器 |
-| `POST /v1/exec` | `{connection, command, directory?, timeoutMs?, pty?, privilege?, noCache?, cacheTtl?}` → `{exitCode, stdout, stderr, timedOut, abnormal, truncated, signal?}`，每路输出上限 2 MiB |
+| `POST /v1/exec` | `{connection, command, directory?, timeoutMs?, pty?, privilege?, noCache?, cacheTtl?}` → `{exitCode, stdout, stderr, timedOut, abnormal, truncated, signal?}`，每路输出上限 2 MiB；`directory` 不能带换行等控制字符 |
 | `POST /v1/jobs` | 参数同 `exec`（`timeoutMs` 默认 30 分钟，最长 4 小时）开后台命令 → 201 `{job, timeoutMs}` |
 | `POST /v1/jobs/poll` | `{connection, job, stdoutOffset?, stderrOffset?, waitMs?}` 取输出 → `{job, state, exitCode, signal?, durationMs, stdout, stderr, stdoutOffset, stderrOffset, stdoutTotal, stderrTotal, stdoutSkipped, stderrSkipped, more}` |
 | `POST /v1/jobs/stop` | `{connection, job}` 停掉后台命令 → 同上，多 `stopped`（本次停掉为 `true`，已结束为 `false`） |
@@ -102,7 +102,7 @@ claude.ai 要用 `Request headers` 接入（现在是 beta，部分账号没有�
 | `PUT /v1/upload?connection&path&size&mtime&fileId&offset&final` | 从 offset 起提交数据块（每块 32 MiB） |
 | `GET /v1/download?connection&path&offset` | 流式下载，响应头带 `x-file-size`、`x-file-mtime`、`x-offset` |
 | `POST /v1/fs/stat` `/v1/fs/mkdirp` `/v1/fs/walk` | `{connection, path}` 查元数据、建目录、遍历 |
-| `POST /v1/session/close` | `{connection?}` 断开缓存连接，省略则断开全部 |
+| `POST /v1/session/close` | `{connection?, jobs?}` 断开缓存连接，省略则断开全部；返 `{closed, busy}`，`busy` 是有后台命令在跑、所以没断开的机器。`jobs: true`（仅管理身份，须指明机器）连后台命令一起停 |
 | `GET /v1/whoami` | 当前令牌名、是否管理员、版本号；网页签发令牌另带 `expiresAt`（`null` 永不过期）、`maxUses`（`null` 不限）、`useCount` |
 
 `exec`、`jobs`、`upload/prepare`、`download`、`fs/mkdirp`、`fs/walk` 和分块 `PUT /v1/upload` 均可带 `run` 参数挂进任务。
@@ -128,7 +128,7 @@ claude.ai 要用 `Request headers` 接入（现在是 beta，部分账号没有�
 
 仅发起者本人可轮询和终止（审计身份原样匹配，他人或管理 token 拿 id 也返 404）；令牌吊销后同名重签的不能接手旧令牌的任务和后台命令。单机同时最多 4 条（超限 429），每路内存仅留最近 1 MiB（取太慢时 `stdoutSkipped` / `stderrSkipped` 报告跳过字节数）；若开了输出留存，按 `exec` 同样规则存前 2 MiB。
 
-结束后结果留存 10 分钟（最多留最近 8 条），超时后轮询返 404。有后台命令在跑时，`session/close` 不断开该机缓存连接；管理员改机器地址、凭据或路线，删机器，或删主机指纹/主机 CA 时，在跑的后台命令会被停掉（记 `abnormal`）。
+结束后结果留存 10 分钟（最多留最近 8 条），超时后轮询返 404。有后台命令在跑时，`session/close` 不断开该机缓存连接（返回里的 `busy` 会列出这台机器，`stop-daemon` 也会单独说明）。收权时在跑的后台命令会被停掉（记 `abnormal`）：管理员改机器的地址、凭据、路线、命令名单或提权设置，删机器，删主机指纹/主机 CA，带 `jobs` 强制断开；令牌被吊销或改了范围时，停它开的那些。
 
 审计里后台命令仍是普通 `exec`（停掉的记 `stopped`，算失败）。运行期间 DO 每 30 秒唤醒保活并按时长计费；网关重启或部署新版本会丢掉运行中的任务（轮询返 404，远端进程未必自动结束），实例下次被唤醒时把它的审计补成 `abnormal`。如果挂进了任务，命令还在跑时任务不算空闲，空闲从它结束时算起。提权的后台命令最多等 60 秒进入执行，等不到（比如远端要二次验证）返 504。
 

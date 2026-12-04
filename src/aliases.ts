@@ -19,11 +19,28 @@ const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u20
 const EMAIL = /^[^\s@()/]+@[^\s@()/]+$/;
 const SERVICE_TOKEN = /^[^\s@()/]+\.access$/;
 
+/** 网关自己用的身份名：管理 token 记成 admin，定时清理记成 system。显示名和令牌名都不能用（不分大小写） */
+export const RESERVED_ACTOR_NAMES: readonly string[] = ['admin', 'system'];
+
+/** 显示名、令牌名互相比较时用的写法：不分大小写 */
+export function actorNameKey(name: string): string {
+  return name.trim().toLowerCase();
+}
+
+/** 长得像 Access 身份（邮箱、服务令牌 ID）：这样的显示名会被看成另一个人 */
+export function looksLikeIdentity(name: string): boolean {
+  const s = name.trim().toLowerCase();
+  return EMAIL.test(s) || SERVICE_TOKEN.test(s);
+}
+
 /**
  * 校验一份映射。返回整理好的列表（去首尾空白，身份转小写，按身份排序），出错返回错误信息。
- * 显示名不能有括号和斜杠：审计身份用它们接 Access 身份和 /mcp，显示名里有的话会看成另一种身份
+ * 显示名不能有括号和斜杠：审计身份用它们接 Access 身份和 /mcp，显示名里有的话会看成另一种身份。
+ * 显示名也不能让人认错成别的主体：不能是 admin、system，不能长得像邮箱或服务令牌 ID。
+ * 和令牌重名要查库，在保存的地方另查（admin.ts）。几个身份叫同一个名字是允许的（一个人有邮箱和服务令牌两种身份）。
+ * stored：读存下的映射时用，不查「认错主体」这几条——它们是后来加的，不能因为旧数据里有一条不合新规矩就把整份映射当成没有
  */
-export function validateActorAliases(v: unknown): ActorAlias[] | string {
+export function validateActorAliases(v: unknown, stored = false): ActorAlias[] | string {
   if (!Array.isArray(v)) return 'actorAliases 必须是数组';
   if (v.length > ACTOR_ALIAS_MAX) return `身份别名最多 ${ACTOR_ALIAS_MAX} 条`;
   const out: ActorAlias[] = [];
@@ -46,6 +63,10 @@ export function validateActorAliases(v: unknown): ActorAlias[] | string {
     if (!name || [...name].length > ACTOR_ALIAS_NAME_MAX || HIDDEN.test(name) || /[()/]/.test(name)) {
       return `显示名须为 1–${ACTOR_ALIAS_NAME_MAX} 个字符，不能包含括号、斜杠或不可见字符`;
     }
+    if (!stored) {
+      if (RESERVED_ACTOR_NAMES.includes(actorNameKey(name))) return `显示名不能用 ${name}：这是网关自己的身份名`;
+      if (looksLikeIdentity(name)) return `显示名不能是邮箱或服务令牌 ID 的样子: ${name}`;
+    }
     if (seen.has(identity)) return `身份重复: ${identity}`;
     seen.add(identity);
     out.push({ identity, name });
@@ -57,7 +78,7 @@ export function validateActorAliases(v: unknown): ActorAlias[] | string {
 export function parseActorAliases(raw: string | null | undefined): ActorAlias[] {
   if (!raw) return [];
   try {
-    const list = validateActorAliases(JSON.parse(raw));
+    const list = validateActorAliases(JSON.parse(raw), true);
     return typeof list === 'string' ? [] : list;
   } catch {
     return [];

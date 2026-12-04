@@ -125,7 +125,7 @@
 
 ### `POST /v1/session/close`
 
-请求 `{"connection"?: "web-1"}`（省略则断开全部，受限令牌仅断范围内），返 `{"ok": true, "closed": ["web-1"]}`。
+请求 `{"connection"?: "web-1", "jobs"?: true}`（省略 `connection` 则断开全部，受限令牌仅断范围内），返 `{"ok": true, "closed": ["web-1"], "busy": []}`。有后台命令在跑的机器不断开，列在 `busy` 里。`jobs: true` 先停掉这台机器上在跑的后台命令再断开，返回另带 `stoppedJobs`；仅管理身份可用（令牌返 403），且须指明 `connection`（否则 400）。
 
 ## 命令执行
 
@@ -194,9 +194,9 @@
 ## API 令牌
 
 - `GET /v1/admin/tokens`：返回 `source: "d1"`（可改可吊，`lastUsedAt` 每分钟最多更一次）、`source: "secret"`（`API_TOKENS`，只读无范围，期限和次数均 `null`）和已吊销记录。字段：`id, name, prefix, source, createdAt, createdBy, lastUsedAt, revokedAt, connections, commandWhitelist, commandBlacklist, expiresAt, maxUses, useCount`。`connections` 为 `null` 表全部、`[]` 表无。
-- `POST /v1/admin/tokens`：`{"name", "connections"?, "commandWhitelist"?, "commandBlacklist"?, "expiresAt"?, "maxUses"?}`。`name` 1–64 字符无空白/控制字符/括号/斜杠；`expiresAt` 须在未来且 ≤3650 天；`maxUses` 为 1–1000000 整数；两者传 `null` 或省略为不限。返 201 含一次性明文 `token`（`cfs_` + 43 字符）及 `useCount: 0`。未吊销重名返 409（含已过期未吊销的）。
-- `PATCH /v1/admin/tokens/:id`：更新 `connections` / `commandWhitelist` / `commandBlacklist` / `expiresAt` / `maxUses` 任意非空子集（不可改 `name`，传 `useCount` 返 400，清空名单传 `[]`），下次请求生效。不存在 404，已吊销 409，改动记 `token.update`。
-- `DELETE /v1/admin/tokens/:id`：立即吊销，返 `{"ok": true}`。
+- `POST /v1/admin/tokens`：`{"name", "connections"?, "commandWhitelist"?, "commandBlacklist"?, "expiresAt"?, "maxUses"?}`。`name` 1–64 字符无空白/控制字符/括号/斜杠/`@`，不能是 `admin`、`system`，也不能和某条身份别名的显示名相同（409）；`expiresAt` 须在未来且 ≤3650 天；`maxUses` 为 1–1000000 整数；两者传 `null` 或省略为不限。返 201 含一次性明文 `token`（`cfs_` + 43 字符）及 `useCount: 0`。未吊销重名返 409（含已过期未吊销的）。
+- `PATCH /v1/admin/tokens/:id`：更新 `connections` / `commandWhitelist` / `commandBlacklist` / `expiresAt` / `maxUses` 任意非空子集（不可改 `name`，传 `useCount` 返 400，清空名单传 `[]`），下次请求生效。不存在 404，已吊销 409，改动记 `token.update`。改了范围（三个名单任一）时停掉这个令牌在跑的后台命令，返回另带 `stoppedJobs` 和 `jobsNotStopped`（没通知到的机器数）。
+- `DELETE /v1/admin/tokens/:id`：立即吊销，并停掉它在跑的后台命令，返 `{"ok": true, "stoppedJobs": 0, "jobsNotStopped": 0}`（`jobsNotStopped` 是没通知到的机器数，不为 0 时审计详情里写明）。
 - `POST /v1/admin/tokens/:id/purge`：删除已吊销的令牌，从列表去掉，返 `{"ok": true}`，记 `token.delete`；审计记录不动。未吊销返 409，不存在返 404。
 
 范围、有效期和次数只约束 `source: "d1"` 令牌。计次覆盖所有先写审计 `started` 的机器操作：`exec`、`jobs`、`trust-host`、`upload/prepare`、`download`、`fs/mkdirp`，以及 MCP 的 `ssh_exec`、`ssh_job_start`、`ssh_read_file`、`ssh_write_file`、`ssh_trust_host`；列机器、`whoami`、`fs/stat`、`fs/walk`、分块 `PUT /v1/upload`、`session/close`、`runs`、`jobs/poll`、`jobs/stop` 不计次。原子扣次、次数用完后的 403、上传分块校验和范围防探测规则见 [security.md](security.md#令牌有效期和次数)。
@@ -360,7 +360,7 @@
 | `execOutput` | 布尔 |
 | `execOutputRetentionDays` | 1–3650 整数（同时管终端录像） |
 | `recording` | 布尔（仅对之后新开终端生效） |
-| `actorAliases` | 整份替换，最多 100 条：`identity` 为邮箱或 `.access` 结尾的服务令牌 ID（≤128 字符，存小写、不重复）；`name` 为 1–32 字符，不含括号、斜杠和不可见字符。每条增删改记一条 `settings.update`，单次超 10 条合记一条 |
+| `actorAliases` | 整份替换，最多 100 条：`identity` 为邮箱或 `.access` 结尾的服务令牌 ID（≤128 字符，存小写、不重复）；`name` 为 1–32 字符，不含括号、斜杠和不可见字符；不能是 `admin`、`system`，不能是邮箱或服务令牌 ID 的样子，新起或改过的不能和令牌同名（409，不分大小写）；几个身份可以用同一个显示名。每条增删改记一条 `settings.update`，单次超 10 条合记一条 |
 
 未知字段、空体、类型错，或未配 `ARCHIVE` 却开启任一 R2 开关均返 400（关闭随时允许）。请求体上限 32 KiB。
 

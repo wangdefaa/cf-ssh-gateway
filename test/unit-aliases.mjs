@@ -1,7 +1,15 @@
 // 身份别名：网关的校验和比对（src/aliases.ts）、页面上查显示名（public/app/aliases.js）。不需要启动网关。
 // 用法：node test/unit-aliases.mjs
 import assert from 'node:assert/strict';
-import { ACTOR_ALIAS_MAX, diffActorAliases, parseActorAliases, validateActorAliases } from '../src/aliases.ts';
+import {
+  ACTOR_ALIAS_MAX,
+  RESERVED_ACTOR_NAMES,
+  actorNameKey,
+  diffActorAliases,
+  looksLikeIdentity,
+  parseActorAliases,
+  validateActorAliases,
+} from '../src/aliases.ts';
 import { aliasOf, setActorAliases } from '../public/app/aliases.js';
 
 let passed = 0;
@@ -51,6 +59,28 @@ t('显示名 1-32 个字符（按字算，不按字节），不能有括号、�
   assert.equal(typeof bad('王（管理员）'), 'object', '全角括号可以');
 });
 
+t('显示名不能让人认错成别的主体：不能叫 admin、system，不能像邮箱或服务令牌 ID（不分大小写）；几个身份可以同名', () => {
+  const one = (name) => validateActorAliases([{ identity: 'a@x.com', name }]);
+  for (const name of ['admin', 'Admin', ' ADMIN ', 'system', 'System']) {
+    assert.match(one(name), /^显示名不能用 .+：这是网关自己的身份名$/, JSON.stringify(name));
+  }
+  for (const name of ['bob@example.com', 'Bob@Example.com', 'x@y', `${'f'.repeat(20)}.access`, 'CI.Access']) {
+    assert.match(one(name), /^显示名不能是邮箱或服务令牌 ID 的样子: /, JSON.stringify(name));
+  }
+  assert.equal(typeof one('administrator'), 'object', '只是以 admin 开头的可以');
+  assert.match(one('小王@运维'), /^显示名不能是邮箱或服务令牌 ID 的样子: /, '带一个 @ 的都按邮箱的样子算');
+  // 一个人有邮箱和服务令牌两种身份，可以起同一个名字
+  assert.equal(
+    validateActorAliases([
+      { identity: 'a@x.com', name: '小王' },
+      { identity: SVC, name: '小王' },
+    ]).length,
+    2,
+  );
+  assert.equal(RESERVED_ACTOR_NAMES.includes(actorNameKey(' System ')), true);
+  assert.equal(looksLikeIdentity('小王'), false);
+});
+
 t('不是数组、缺字段、类型不对、身份重复（不分大小写）、超过上限都拒绝', () => {
   assert.equal(validateActorAliases({ 'a@x.com': '小王' }), 'actorAliases 必须是数组');
   assert.equal(validateActorAliases(null), 'actorAliases 必须是数组');
@@ -76,6 +106,11 @@ t('存下的映射读不懂时当成没有，不抛错', () => {
   assert.deepEqual(parseActorAliases('{"a@x.com":"甲"}'), []);
   assert.deepEqual(parseActorAliases('[{"identity":"admin","name":"甲"}]'), []);
   assert.deepEqual(parseActorAliases('[{"identity":"a@x.com","name":"甲"}]'), [{ identity: 'a@x.com', name: '甲' }]);
+  // 后来才加的显示名规矩不追溯：旧数据里有一条叫 admin 的，整份映射照样读得出来（保存时才要求改掉）
+  assert.deepEqual(parseActorAliases('[{"identity":"a@x.com","name":"admin"},{"identity":"b@x.com","name":"c@d.com"}]'), [
+    { identity: 'a@x.com', name: 'admin' },
+    { identity: 'b@x.com', name: 'c@d.com' },
+  ]);
 });
 
 t('比对两份映射：添加、删除、改名各算一条，没变的不算，按身份排序', () => {

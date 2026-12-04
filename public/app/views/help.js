@@ -105,7 +105,7 @@ function bodiesZh(origin) {
     ],
     tokens: [
       ul(
-        '管理 token 仅用于登录面板，不要写进 AI 客户端；日常给每个客户端单独签发 API 令牌，随时可吊销，吊销后可从列表删除。',
+        '管理 token 仅用于登录面板，不要写进 AI 客户端；日常给每个客户端单独签发 API 令牌，随时可吊销，吊销后可从列表删除。吊销或改范围时，它在跑的后台命令会被停掉。',
         '令牌可限定机器范围、命令黑白名单、有效期和次数上限，不能登面板也不能开终端。',
         '命令（含后台命令）、文件操作和登记指纹各计一次，被拒或失败不退回；列机器、任务开关不计次。到期或用完可在编辑里延长或调高上限。',
       ),
@@ -152,7 +152,7 @@ function bodiesZh(origin) {
       code(
         `claude mcp add --transport http cf-ssh ${origin}/mcp \\\n  --header "Authorization: Bearer <令牌>" \\\n  --header "CF-Access-Client-Id: <Client ID>" \\\n  --header "CF-Access-Client-Secret: <Client Secret>"`,
       ),
-      p('经 Access 进来的邮箱和服务令牌 ID 可在', link('#/settings', '设置'), '页的「身份别名」设为易读名称，悬停可看原身份；仅影响页面展示，审计、筛选和导出保留原值。'),
+      p('经 Access 进来的邮箱和服务令牌 ID 可在', link('#/settings', '设置'), '页的「身份别名」设为易读名称，悬停可看原身份；仅影响页面展示，审计、筛选和导出保留原值。显示名不能和令牌同名，也不能叫 admin、system。'),
     ],
     vpc: [
       p('在', link('#/settings', '设置'), '页可查看并管理 Workers VPC 绑定，仅在同时满足「开启 Access 且本人经 Access 登录」「管理身份」「已配 API Token」时可编辑。'),
@@ -235,7 +235,7 @@ function bodiesEn(origin) {
     ],
     tokens: [
       ul(
-        'Keep the admin token for the web UI only; issue separate API tokens per AI client so each can be scoped and revoked independently, then deleted from the list once revoked.',
+        'Keep the admin token for the web UI only; issue separate API tokens per AI client so each can be scoped and revoked independently, then deleted from the list once revoked. Revoking a token or changing its scope stops the background commands it is running.',
         'Tokens can limit machines, command lists, expiry, and use counts; they cannot sign in to the UI or open terminals.',
         'Commands (including background jobs), file ops, and host trust count once each (never refunded on denial/failure); listing machines and task start/end do not count. Edit a token anytime to extend expiry or raise the cap.',
       ),
@@ -282,7 +282,7 @@ function bodiesEn(origin) {
       code(
         `claude mcp add --transport http cf-ssh ${origin}/mcp \\\n  --header "Authorization: Bearer <token>" \\\n  --header "CF-Access-Client-Id: <Client ID>" \\\n  --header "CF-Access-Client-Secret: <Client Secret>"`,
       ),
-      p('Give Cloudflare Access emails and service token IDs friendlier names under "Identity aliases" in ', link('#/settings', 'Settings'), ' (hover for the original). Display only; audit logs, filters, and exports keep the original.'),
+      p('Give Cloudflare Access emails and service token IDs friendlier names under "Identity aliases" in ', link('#/settings', 'Settings'), ' (hover for the original). Display only; audit logs, filters, and exports keep the original. A display name cannot match a token name or be admin or system.'),
     ],
     vpc: [
       p('View and manage Workers VPC bindings in ', link('#/settings', 'Settings'), '. Editing requires Access with a human login, admin role, and a configured Cloudflare API token.'),

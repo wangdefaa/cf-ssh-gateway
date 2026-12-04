@@ -1,6 +1,6 @@
 import type { Env, Fail } from './env';
 import type { Actor } from './auth';
-import { validateName } from './policy';
+import { badDirectory, validateName } from './policy';
 import {
   type AuditStarted,
   audit,
@@ -13,6 +13,7 @@ import {
   getRunState,
   jumpDependents,
   refreshRunSummary,
+  startedExecConns,
   tokenLimitRow,
 } from './db';
 import { type TokenScope, scopeDenied } from './scope';
@@ -28,7 +29,7 @@ import {
 } from './run';
 import type { UploadGrant } from './session';
 import { redactCommand } from './redact';
-import { JOB_ID_RE } from './jobbuf';
+import { JOB_ID_RE, JOB_TIMEOUT_MAX } from './jobbuf';
 
 export class HttpError extends Error {
   constructor(
@@ -295,6 +296,13 @@ export function optStr(v: unknown, field: string): string | undefined {
   return strParam(v, field);
 }
 
+/** 远端工作目录：不能有换行等控制字符（见 policy.ts 的 badDirectory） */
+export function dirParam(v: unknown, field = 'directory'): string | undefined {
+  const s = optStr(v, field);
+  if (s !== undefined && (badDirectory(s) || s.length > 4096)) throw new HttpError(400, `${field} 不能包含换行等控制字符，最长 4096 个字符`);
+  return s;
+}
+
 export function pathParam(v: unknown, field = 'path'): string {
   const s = strParam(v, field);
   if (s.includes('\0') || s.length > 4096) throw new HttpError(400, `${field} 非法`);
@@ -318,6 +326,35 @@ export function optInt(v: unknown, field: string, min: number, max: number): num
 export async function closeConnAndDependents(env: Env, name: string): Promise<void> {
   const affected = [name, ...(await jumpDependents(env, name))];
   await Promise.all(affected.map((n) => stubFor(env, n).closeSession({ shells: true })));
+}
+
+/**
+ * 令牌被吊销或改了范围：它开的后台命令（最长能跑 4 小时）不再接着跑。
+ * 从审计里找它还停在 started 的命令在哪些机器上，让那几台停掉它开的。
+ * 尽力而为，不抛错：吊销已经生效，没停成的由调用方写进审计。failed 是没通知到的机器数（查不出有哪些机器时算 1）
+ */
+export async function revokeTokenJobs(env: Env, tokenName: string): Promise<{ stopped: number; failed: number }> {
+  let names: string[];
+  try {
+    names = await startedExecConns(env, tokenName, Date.now() - JOB_TIMEOUT_MAX - 10 * 60_000);
+  } catch (err) {
+    console.error('revoke token jobs: lookup failed', (err as Error)?.message);
+    return { stopped: 0, failed: 1 };
+  }
+  const results = await Promise.allSettled(names.map((n) => stubFor(env, n).revokeJobs({ token: tokenName })));
+  let stopped = 0;
+  let failed = 0;
+  for (const r of results) {
+    if (r.status === 'fulfilled') stopped += r.value.stopped;
+    else failed++;
+  }
+  return { stopped, failed };
+}
+
+/** 吊销、改范围的审计详情：停掉了后台命令、或者没停成的，在后面写明 */
+export function withJobsNote(detail: string, jobs: { stopped: number; failed: number }): string {
+  if (jobs.failed) return `${detail}，有 ${jobs.failed} 台机器上的后台命令没停成`;
+  return jobs.stopped ? `${detail}，停掉后台命令 ${jobs.stopped} 条` : detail;
 }
 
 export function optPrivilege(v: unknown): 'sudo' | 'su' | undefined {

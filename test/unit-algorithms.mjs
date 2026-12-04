@@ -41,17 +41,20 @@ t('打过补丁的 ssh2 认所有要提出的算法（不认的话 connect 直�
   assert.ok(!c.DEFAULT_KEX.includes(PQ_KEX));
 });
 
-t('主机公钥：按 RSA、P-384、P-521、Ed25519、P-256 排，和传进来的顺序无关', () => {
+t('主机公钥：按 RSA、P-384、P-521、Ed25519、P-256 排，和传进来的顺序无关；SHA-1 的 ssh-rsa 签名排在最后', () => {
   assert.deepEqual(hostKeyAlgorithms(HOST_KEY_TYPES), [
     'rsa-sha2-512',
     'rsa-sha2-256',
-    'ssh-rsa',
     'ecdsa-sha2-nistp384',
     'ecdsa-sha2-nistp521',
     'ssh-ed25519',
     'ecdsa-sha2-nistp256',
+    'ssh-rsa',
   ]);
-  assert.deepEqual(hostKeyAlgorithms(['ssh-ed25519', 'ssh-rsa']), ['rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa', 'ssh-ed25519']);
+  // 服务器有别的类型的公钥时，不会因为它不支持 rsa-sha2 就退到 SHA-1
+  assert.deepEqual(hostKeyAlgorithms(['ssh-ed25519', 'ssh-rsa']), ['rsa-sha2-512', 'rsa-sha2-256', 'ssh-ed25519', 'ssh-rsa']);
+  // 只登记了 RSA 的主机还能连只会 ssh-rsa 的老服务器
+  assert.deepEqual(hostKeyAlgorithms(['ssh-rsa']), ['rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa']);
   assert.deepEqual(hostKeyAlgorithms(['ssh-ed25519']), ['ssh-ed25519']);
   assert.deepEqual(hostKeyAlgorithms(['ssh-dss', 'x']), []);
 });

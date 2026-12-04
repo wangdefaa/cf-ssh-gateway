@@ -1237,9 +1237,13 @@ def cmd_stop_daemon(argv, cfg):
     body = {'connection': pos[0]} if (pos and pos[0]) else {}
     r = request(cfg, 'POST', '/v1/session/close', json_body=body)
     closed = r.get('closed') or []
+    # 有后台命令在跑的机器不会断开（免得把命令掐掉），和「本来就没有缓存连接」分开说
+    busy = r.get('busy') or []
     if closed:
         out('已关闭网关上的缓存连接: %s' % ', '.join(_js_str(x) for x in closed))
-    else:
+    if busy:
+        out('有后台命令在跑，没有断开: %s' % ', '.join(_js_str(x) for x in busy))
+    if not closed and not busy:
         out('网关上没有缓存连接')
     return 0
 
@@ -1255,6 +1259,10 @@ def _makedirs_0700(dir_path):
     except FileExistsError:
         if not os.path.isdir(dir_path):
             raise
+
+
+# 配置里跟着某一个网关走的凭据：换了网关地址就不能再用
+GATEWAY_BOUND_KEYS = ('adminToken', 'accessClientId', 'accessClientSecret')
 
 
 def cmd_init(argv):
@@ -1286,8 +1294,11 @@ def cmd_init(argv):
     parent = os.path.dirname(p)
     if parent:
         _makedirs_0700(parent)
-    # --force 换令牌时只换 url 和 token：文件里手工加的 Access 服务令牌、adminToken 等照旧
+    # --force 换令牌时只换 url 和 token：文件里手工加的 Access 服务令牌、adminToken 等照旧。
+    # 网关地址也换了的话，这几项是旧网关的凭据，不能跟着发给新地址：去掉，并说明
+    url = opts['url'].rstrip('/')
     data = {}
+    dropped = []
     if os.path.exists(p):
         try:
             with open(p, 'r', encoding='utf-8') as f:
@@ -1296,7 +1307,12 @@ def cmd_init(argv):
                 data = old
         except (OSError, ValueError):
             data = {}
-    data['url'] = opts['url'].rstrip('/')
+    old_url = data.get('url')
+    if not isinstance(old_url, str) or old_url.rstrip('/') != url:
+        for k in GATEWAY_BOUND_KEYS:
+            if data.pop(k, None) is not None:
+                dropped.append(k)
+    data['url'] = url
     data['token'] = token
     o_binary = getattr(os, 'O_BINARY', 0)
     fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | o_binary, 0o600)
@@ -1311,6 +1327,8 @@ def cmd_init(argv):
         content = json.dumps(data, indent=2, ensure_ascii=False) + '\n'
         fh.write(content.encode('utf-8'))
     out('已写入 %s' % p)
+    if dropped:
+        write_stderr('网关地址变了，没有保留旧配置里的 %s（它们是旧网关的凭据）；新网关需要的话请重新填写\n' % '、'.join(dropped))
     return 0
 
 

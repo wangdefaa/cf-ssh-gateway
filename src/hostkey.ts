@@ -40,14 +40,20 @@ export function normalizeFingerprint(fp: string): string | null {
 
 /**
  * 把公钥类型映射成 ssh2 的 serverHostKey 算法列表，强制协商出这些类型。
- * 按 HOST_KEY_TYPES 的偏好排序，和传进来的顺序无关
+ * 按 HOST_KEY_TYPES 的偏好排序，和传进来的顺序无关。
+ * RSA 公钥有三种签名算法：SHA-2 的两种跟着 RSA 的位置走；`ssh-rsa` 用 SHA-1 签握手，
+ * 排在整张表最后，只给不支持 rsa-sha2 的老服务器兜底（它还有别的类型的公钥时就用别的）
  */
 export function hostKeyAlgorithms(keyTypes: readonly string[]): string[] {
   const out: string[] = [];
+  let rsa = false;
   for (const t of HOST_KEY_TYPES) {
     if (!keyTypes.includes(t)) continue;
-    if (t === 'ssh-rsa') out.push('rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa');
-    else out.push(t);
+    if (t === 'ssh-rsa') {
+      rsa = true;
+      out.push('rsa-sha2-512', 'rsa-sha2-256');
+    } else out.push(t);
   }
+  if (rsa) out.push('ssh-rsa');
   return out;
 }

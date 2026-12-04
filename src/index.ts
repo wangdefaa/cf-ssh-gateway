@@ -49,6 +49,7 @@ import {
   audited,
   closeConnAndDependents,
   connParam,
+  dirParam,
   endRun,
   failOutcome,
   failResponse,
@@ -289,7 +290,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, actor: Actor
       const p = {
         ...common(b, actor),
         command: strParam(b.command, 'command'),
-        directory: optStr(b.directory, 'directory'),
+        directory: dirParam(b.directory),
         timeoutMs: optInt(b.timeoutMs, 'timeoutMs', 1, MAX_TTL),
         pty: optBool(b.pty, 'pty'),
         privilege: optPrivilege(b.privilege),
@@ -314,7 +315,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, actor: Actor
       const p = {
         ...common(b, actor),
         command: strParam(b.command, 'command'),
-        directory: optStr(b.directory, 'directory'),
+        directory: dirParam(b.directory),
         timeoutMs: optInt(b.timeoutMs, 'timeoutMs', 1, JOB_TIMEOUT_MAX),
         pty: optBool(b.pty, 'pty'),
         privilege: optPrivilege(b.privilege),
@@ -528,6 +529,14 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, actor: Actor
 
     case 'POST /v1/session/close': {
       const b = await readJson(req);
+      // jobs：连同在跑的后台命令一起停掉再断开。别人开的命令也会停，所以只给管理身份，而且要指明机器
+      const force = optBool(b.jobs, 'jobs') ?? false;
+      if (force && !actor.admin) {
+        const denied = '停掉后台命令需要管理 token';
+        log({ action: 'session.close', connection: b.connection ? connParam(b.connection) : undefined, outcome: `error 403: ${denied}` });
+        throw new HttpError(403, denied);
+      }
+      if (force && !b.connection) throw new HttpError(400, 'jobs 要和 connection 一起用');
       let names: string[];
       if (b.connection) {
         const name = connParam(b.connection);
@@ -541,10 +550,17 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, actor: Actor
         // 没指定机器时断开全部；限定了机器的 token 只断开自己范围内的
         names = filterByScope(actor.scope, await listConns(env)).map((c) => c.name);
       }
-      const results = await Promise.all(names.map((n) => stubFor(env, n).closeSession()));
+      const results = await Promise.all(names.map((n) => stubFor(env, n).closeSession(force ? { jobs: true } : {})));
       const closed = names.filter((_, i) => results[i].closed);
-      log({ action: 'session.close', connection: b.connection ? names[0] : undefined, outcome: `closed=${closed.length}` });
-      return Response.json({ ok: true, closed });
+      // 有后台命令在跑、所以没断开的机器
+      const busy = names.filter((_, i) => results[i].busy > 0);
+      const stopped = results.reduce((n, r) => n + r.stopped, 0);
+      log({
+        action: 'session.close',
+        connection: b.connection ? names[0] : undefined,
+        outcome: stopped ? `closed=${closed.length} stopped=${stopped}` : `closed=${closed.length}`,
+      });
+      return Response.json({ ok: true, closed, busy, ...(force ? { stoppedJobs: stopped } : {}) });
     }
   }
 
@@ -655,6 +671,18 @@ async function route(req: Request, env: Env, ctx: ExecutionContext, actor: Actor
           existing.jump_hosts !== JSON.stringify(input.jumpHosts))
       ) {
         await closeConnAndDependents(env, name);
+      } else if (
+        existing &&
+        (existing.command_whitelist !== JSON.stringify(input.commandWhitelist) ||
+          existing.command_blacklist !== JSON.stringify(input.commandBlacklist) ||
+          (existing.privilege_enabled === 1) !== input.privilegeEnabled ||
+          existing.sudo_user !== input.sudoUser ||
+          existing.su_user !== input.suUser ||
+          input.sudoPassword !== undefined ||
+          input.suPassword !== undefined)
+      ) {
+        // 命令名单或提权设置变了：在跑的后台命令是按旧规矩放行的，停掉。连接和终端不动（名单只约束 exec）
+        await stubFor(env, name).revokeJobs();
       }
       // 新机器、或者目标和路线变了：后台读一次系统和架构，地址变了先清掉旧的
       if (!existing || addressChanged || existing.jump_hosts !== JSON.stringify(input.jumpHosts)) {
